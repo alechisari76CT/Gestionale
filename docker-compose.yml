@@ -1,0 +1,15 @@
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: gestionale
+      POSTGRES_USER: gestionale
+      POSTGRES_PASSWORD: gestionale
+    ports:
+      - "5432:5432"
+    volumes:
+      - gestionale-postgres:/var/lib/postgresql/data
+
+volumes:
+  gestionale-postgres:

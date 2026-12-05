@@ -1,0 +1,123 @@
+/* ============================================================
+   THEME — theme.css
+   Base layer condiviso: elementi, pulsanti, form, tabelle,
+   card e modali. Usa i token di variables.css.
+   Le regole usano :where() o bassa specificità così gli stili
+   specifici dei componenti possono sempre rifinirle.
+   ============================================================ */
+
+* { box-sizing: border-box; }
+
+body { margin: 0; min-width: 320px; min-height: 100vh; }
+button, input { font: inherit; }
+button { color: inherit; }
+::selection { background: var(--brand); color: var(--ink); }
+
+h1, h2 { font-family: var(--font-display); }
+
+/* --- Focus accessibile e coerente --- */
+:where(button, a, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--brand-strong);
+  outline-offset: 1px;
+}
+
+/* --- Scrollbar --- */
+* { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+*::-webkit-scrollbar { width: 9px; height: 9px; }
+*::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 8px; background: var(--border-strong) content-box; }
+*::-webkit-scrollbar-track { background: transparent; }
+
+/* --- Controlli form: stessa altezza, stesso bordo, stesso focus --- */
+:where(input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):not([type="file"])) {
+  min-height: var(--control-h);
+}
+:where(select) {
+  min-height: var(--control-h);
+  padding: 8px 11px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-0);
+  color: var(--text);
+  font-size: var(--text-base);
+}
+:where(textarea) {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-0);
+  color: var(--text);
+  font: var(--text-base) var(--font-body);
+}
+:where(input, select, textarea):focus { border-color: var(--brand-strong); box-shadow: var(--ring); outline: none; }
+:where(input)::placeholder, :where(textarea)::placeholder { color: #b2b4ac; }
+
+/* --- Transizioni uniformi sugli interattivi --- */
+:where(button) { transition: background .15s ease, border-color .15s ease, color .15s ease, transform .15s ease, box-shadow .15s ease; }
+
+/* --- Pulsanti condivisi --- */
+.primary-button { display: flex; min-height: var(--control-h-lg); align-items: center; justify-content: center; gap: 9px; padding: 9px 17px; border: 1px solid var(--primary); border-radius: var(--radius-md); background: var(--primary); color: white; font-size: var(--text-base); font-weight: 600; cursor: pointer; box-shadow: var(--shadow-md); }
+.primary-button:hover { background: #343830; border-color: #343830; transform: translateY(-1px); }
+.primary-button:active { transform: translateY(0); }
+.primary-button:disabled { opacity: .5; cursor: not-allowed; transform: none; }
+
+.secondary-button { display: flex; min-height: var(--control-h-lg); align-items: center; justify-content: center; gap: 7px; padding: 8px 15px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--surface-0); color: var(--text-mid); font-size: var(--text-base); font-weight: 600; cursor: pointer; }
+.secondary-button:hover { background: var(--surface-2); border-color: #c8c5bb; color: var(--text); }
+.secondary-button:disabled { opacity: .5; cursor: not-allowed; }
+.secondary-button.danger { border-color: #e0bdb5; color: var(--danger); }
+.secondary-button.danger:hover { background: var(--danger-soft); border-color: var(--danger); }
+
+.row-actions { display: flex; justify-content: flex-end; gap: 5px; }
+.row-actions button, .icon-button { display: grid; width: 32px; height: 32px; place-items: center; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); background: var(--surface-0); color: var(--text-muted); cursor: pointer; }
+.row-actions button:hover, .icon-button:hover { background: var(--surface-2); color: var(--text); }
+.row-actions button.danger { color: var(--danger); }
+.row-actions button.danger:hover { background: var(--danger-soft); border-color: #e0bdb5; }
+
+/* --- Tabelle applicative: intestazioni coerenti e righe alternate --- */
+.clients-table, .movements-table, .stock-table, .cash-table,
+.external-services-table, .supplier-monthly-table { width: 100%; border-collapse: collapse; }
+
+.clients-table th, .movements-table th, .stock-table th, .cash-table th,
+.external-services-table th, .supplier-monthly-table th {
+  padding: 11px 14px;
+  background: var(--surface-3);
+  color: var(--text-faint);
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: .08em;
+  text-align: left;
+  text-transform: uppercase;
+}
+
+.clients-table td, .movements-table td, .stock-table td, .cash-table td,
+.external-services-table td, .supplier-monthly-table td {
+  padding: 13px 14px;
+  border-top: 1px solid var(--border);
+  color: var(--text-mid);
+  font-size: var(--text-sm);
+}
+
+.clients-table tbody tr:nth-child(even) td,
+.movements-table tbody tr:nth-child(even) td,
+.stock-table tbody tr:nth-child(even) td,
+.cash-table tbody tr:nth-child(even) td,
+.external-services-table tbody tr:nth-child(even) td { background: var(--surface-zebra); }
+
+.clients-table tbody tr:hover td,
+.movements-table tbody tr:hover td,
+.stock-table tbody tr:hover td,
+.cash-table tbody tr:hover td,
+.external-services-table tbody tr:hover td { background: var(--surface-2); }
+
+/* --- Card: stesso raggio, bordo, ombra --- */
+.panel, .data-card, .summary-card, .clients-folder, .coming-soon-card,
+.settings-card, .package-card, .product-card, .calendar-card, .stock-summary {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+}
+
+/* --- Modali coerenti --- */
+.modal-backdrop { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; padding: 20px; background: #1b1d19a8; backdrop-filter: blur(4px); animation: fade-in .15s ease; }
+.modal-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 25px; }
+.modal-heading h2 { margin: 0; font-size: 21px; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 9px; margin-top: 25px; padding-top: 20px; border-top: 1px solid var(--border); }

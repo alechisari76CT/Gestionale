@@ -1,0 +1,73 @@
+/* ============================================================
+   DESIGN TOKENS — variables.css
+   Unica fonte di verità per colori, raggi, ombre e dimensioni.
+   ============================================================ */
+:root {
+  /* Palette — colori semantici */
+  --primary: #20231e;        /* colore primario (azioni principali) */
+  --secondary: #c5f36b;      /* colore secondario / accento brand */
+  --success: #607b38;        /* successo */
+  --danger: #b55848;         /* errore */
+  --warning: #a56b31;        /* avviso */
+  --info: #566b8a;           /* informazione */
+
+  --success-soft: #e9f4dc;
+  --danger-soft: #f7e4df;
+  --warning-soft: #f6e0c8;
+  --info-soft: #d8e8ef;
+
+  /* Brand (alias storici usati nel foglio di stile) */
+  --brand: var(--secondary);
+  --brand-strong: #a8c85f;
+  --brand-soft: #e7efd9;
+  --brand-ring: #c5f36b59;
+  --ink: var(--primary);
+  --ink-soft: #2a2e27;
+
+  /* Superfici */
+  --bg: #f5f3ee;
+  --surface: #faf9f6;
+  --surface-2: #f4f2ec;
+  --surface-3: #efede7;
+  --surface-0: #ffffff;
+  --surface-zebra: #f7f6f1;
+
+  /* Bordi */
+  --border: #e3e0d8;
+  --border-strong: #d6d3ca;
+
+  /* Testo */
+  --text: #242621;
+  --text-mid: #62665b;
+  --text-muted: #797c71;
+  --text-faint: #94968c;
+
+  /* Tipografia */
+  --font-body: 'DM Sans', sans-serif;
+  --font-display: 'Manrope', sans-serif;
+  --text-xs: 10px;
+  --text-sm: 11px;
+  --text-base: 12px;
+  --text-md: 13px;
+  --text-lg: 15px;
+
+  /* Dimensioni controlli */
+  --control-h: 36px;
+  --control-h-lg: 38px;
+
+  /* Raggi */
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 18px;
+  --radius-pill: 999px;
+
+  /* Ombre */
+  --shadow-sm: 0 2px 7px #282b2012;
+  --shadow-card: 0 1px 3px #282b200d;
+  --shadow-md: 0 5px 14px rgba(32, 35, 30, .09);
+  --shadow-lg: 0 24px 70px #1115;
+
+  /* Focus ring */
+  --ring: 0 0 0 3px var(--brand-ring);
+}
