@@ -345,7 +345,7 @@ function App() {
 
         <nav>
           <p className="nav-label">MENU PRINCIPALE</p>
-          {sections.filter(({ id, adminOnly, previewFlag }) => (!previewFlag || configurableProductsFlag) && (!adminOnly || profile?.role === 'admin') && (!configured || can(id, 'access')) && !(configured && profile?.role === 'user' && id === 'cash')).map(({ id, label, icon: Icon }) => (
+          {sections.filter(({ id, adminOnly }) => (!adminOnly || profile?.role === 'admin') && (!configured || can(id, 'access')) && !(configured && profile?.role === 'user' && id === 'cash')).map(({ id, label, icon: Icon }) => (
             <button
               key={id}
               className={active === id ? 'nav-item active' : 'nav-item'}
