@@ -2918,6 +2918,12 @@ app.put('/api/assistant/events/:id/unload', authenticate, roomAssistantOnly, asy
   }
 });
 
+const distPath = path.resolve(process.cwd(), 'dist');
+app.use(express.static(distPath));
+app.get(/^(?!\/api(?:\/|$)).*/, (_request, response) => {
+  response.sendFile(path.join(distPath, 'index.html'));
+});
+
 await ensureAdmin();
 await restoreSatelliteTransferLinks();
 
