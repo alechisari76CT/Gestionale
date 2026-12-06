@@ -45,7 +45,7 @@ const decorations = [
 ];
 
 const fonts = ['Manrope', 'DM Sans', 'Arial', 'Georgia', 'Trebuchet MS', 'Courier New'];
-const uid = () => crypto.randomUUID();
+const uid = () => randomUUID();
 
 function readProjects() {
   try {
@@ -683,3 +683,4 @@ export default function InvitationEditor({ event, onClose }) {
     </div>
   );
 }
+import { randomUUID } from '../../uuid';

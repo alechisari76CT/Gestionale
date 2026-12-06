@@ -2566,7 +2566,7 @@ app.post('/api/satellite-cash/:id/approve', authenticate, adminOnly, async (requ
       return officialId;
     };
     costs.push({
-      id: assertOfficialIdAvailable(crypto.randomUUID()),
+      id: assertOfficialIdAvailable(randomUUID()),
       satelliteCashId: cash.id,
       transferType: 'opening',
       transferDate: approvalTransferDate,
@@ -2584,7 +2584,7 @@ app.post('/api/satellite-cash/:id/approve', authenticate, adminOnly, async (requ
         ? movement.allocations
         : { partyhouse: 0, laboratorio: 0, mascotte: 0, [movement.area]: Number(movement.amount) };
       const official = {
-        id: assertOfficialIdAvailable(crypto.randomUUID()),
+        id: assertOfficialIdAvailable(randomUUID()),
         satelliteCashId: cash.id,
         satelliteMovementId: movement.id,
         transferType: 'movement',
@@ -2606,7 +2606,7 @@ app.post('/api/satellite-cash/:id/approve', authenticate, adminOnly, async (requ
     const finalBalance = Number(cash.opening_balance) + movements.reduce((sum, movement) =>
       sum + (movement.direction === 'income' ? 1 : -1) * Number(movement.amount), 0);
     costs.push({
-      id: assertOfficialIdAvailable(crypto.randomUUID()),
+      id: assertOfficialIdAvailable(randomUUID()),
       satelliteCashId: cash.id,
       transferType: 'return',
       transferDate: approvalTransferDate,
@@ -2797,7 +2797,7 @@ app.put('/api/assistant/events/:id/unload-draft', authenticate, roomAssistantOnl
         throw new Error(`Quantità non valida per ${product.code || product.description}. Usa incrementi di ${step}.`);
       }
       return {
-        id: load.id || crypto.randomUUID(),
+        id: load.id || randomUUID(),
         productId: product.id,
         code: product.code,
         description: product.name || product.description,
@@ -2863,7 +2863,7 @@ app.put('/api/assistant/events/:id/unload', authenticate, roomAssistantOnly, asy
       }
       if (quantity > Number(stockWithoutEvent[product.id] || 0)) throw new Error(`Giacenza insufficiente per ${product.code || product.description}.`);
       return {
-        id: load.id && typeof load.id === 'string' ? load.id : crypto.randomUUID(),
+        id: load.id && typeof load.id === 'string' ? load.id : randomUUID(),
         productId: product.id,
         code: product.code,
         description: product.name || product.description,

@@ -77,7 +77,7 @@ export async function saveInvitationDocument(invitationDocument) {
   const current = existing.find((item) => item.eventId && item.eventId === invitationDocument.eventId);
   const entry = {
     ...invitationDocument,
-    id: current?.id || crypto.randomUUID(),
+    id: current?.id || randomUUID(),
     createdAt: current?.createdAt || new Date().toISOString(),
     updatedAt: new Date().toISOString(),
   };
@@ -117,3 +117,4 @@ export function imageFileToDataUrl(file) {
     reader.readAsDataURL(file);
   });
 }
+import { randomUUID } from './uuid';

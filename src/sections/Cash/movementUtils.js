@@ -154,7 +154,7 @@ export function movementDiff(previous, next) {
 
 export function createHistoryEntry({ user, reason, previous, next, timestamp = new Date().toISOString() }) {
   return {
-    id: crypto.randomUUID(),
+    id: randomUUID(),
     userId: user?.id || null,
     userName: user?.display_name || user?.username || 'Utente',
     timestamp,
@@ -177,3 +177,4 @@ export function preserveMovementMetadata(previous, next) {
     transferDate: previous?.transferDate || next.transferDate,
   };
 }
+import { randomUUID } from '../../uuid';

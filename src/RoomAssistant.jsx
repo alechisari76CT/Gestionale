@@ -40,7 +40,7 @@ function UnloadModal({ event, products, onClose, onSaved }) {
       if (!next) return retained;
       const previous = items.find((load) => load.productId === product.id);
       return [...retained, {
-        id: previous?.id || crypto.randomUUID(),
+        id: previous?.id || randomUUID(),
         productId: product.id,
         code: product.code,
         description: product.name,
@@ -202,3 +202,4 @@ export default function RoomAssistant() {
     />}
   </div>;
 }
+import { randomUUID } from './uuid';

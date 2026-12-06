@@ -80,7 +80,7 @@ export default function ProductionRulesPreview({ initialRules, onChange }) {
   const updateSelected = (changes) => setRules((items) => items.map((item) => item.id === selected.id ? { ...item, ...changes } : item));
   const addRule = () => {
     const rule = {
-      id: crypto.randomUUID(),
+      id: randomUUID(),
       product: 'Calamite',
       shape: 'Rotonda',
       material: 'Plexiglass',
@@ -159,3 +159,4 @@ export default function ProductionRulesPreview({ initialRules, onChange }) {
     {message && <div className="settings-user-message" role="status">{message}</div>}
   </div>;
 }
+import { randomUUID } from '../../uuid';

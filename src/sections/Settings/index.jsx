@@ -241,7 +241,7 @@ function Settings() {
                 setSettings((current) => ({
                   ...current,
                   supplierDeliveryRules: [...(current.supplierDeliveryRules || []), {
-                    id: crypto.randomUUID(), supplierId: '', category: 'Tutte le categorie', direction: '+', amount: 45, unit: 'minutes',
+                    id: randomUUID(), supplierId: '', category: 'Tutte le categorie', direction: '+', amount: 45, unit: 'minutes',
                   }],
                 }));
                 setSaved(false);
@@ -363,7 +363,7 @@ function Settings() {
               const tags = backgroundTag.split(',').map((tag) => tag.trim().toLocaleLowerCase('it')).filter(Boolean);
               setBackgroundUploading(true);
               Promise.allSettled(files.map(async (file) => ({
-                id: crypto.randomUUID(),
+                id: randomUUID(),
                 name: file.name,
                 tags,
                 data: await imageFileToDataUrl(file),
@@ -457,3 +457,4 @@ function Settings() {
 }
 
 export default Settings;
+import { randomUUID } from '../../uuid';

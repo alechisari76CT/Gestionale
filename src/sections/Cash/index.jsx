@@ -446,7 +446,7 @@ function Cash() {
       return;
     }
     const nextCost = {
-      id: crypto.randomUUID(),
+      id: randomUUID(),
       date: costForm.date,
       destination: costForm.destination,
       supplier: supplier.company,
@@ -478,7 +478,7 @@ function Cash() {
     const counterpartyId = draft.counterpartyType === 'other' ? 'other' : draft.counterpartyId || '';
     const counterpartyName = draft.counterpartyType === 'none' ? '' : draft.counterpartyName || '';
     const nextCost = {
-      id: crypto.randomUUID(),
+      id: randomUUID(),
       date: draft.date,
       destination: sections.find((section) => section.id === draft.register)?.label || 'Contanti',
       supplier: counterpartyName,
@@ -537,7 +537,7 @@ function Cash() {
     const amount = Object.values(allocations).reduce((sum, value) => sum + value, 0);
     if (!transferForm.date || !Number.isFinite(amount) || amount <= 0) return;
     const transfer = {
-      id: crypto.randomUUID(),
+      id: randomUUID(),
       date: transferForm.date,
       amount,
       allocations,
@@ -1034,3 +1034,4 @@ function Cash() {
 }
 
 export default Cash;
+import { randomUUID } from '../../uuid';

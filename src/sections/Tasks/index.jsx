@@ -75,7 +75,7 @@ function Tasks() {
   };
 
   const add = (form) => {
-    setTasks((items) => [...items, { ...form, id: crypto.randomUUID(), createdAt: new Date().toISOString(), completedAt: null }]);
+    setTasks((items) => [...items, { ...form, id: randomUUID(), createdAt: new Date().toISOString(), completedAt: null }]);
     setModal(false);
   };
 
@@ -106,3 +106,4 @@ function Tasks() {
 }
 
 export default Tasks;
+import { randomUUID } from '../../uuid';

@@ -205,7 +205,7 @@ function ImageEditor({ images, onChange }) {
       const reader = new FileReader();
       reader.onerror = reject;
       reader.onload = () => resolve({
-        id: crypto.randomUUID(),
+        id: randomUUID(),
         name: file.name,
         type: file.type,
         size: file.size,
@@ -502,7 +502,7 @@ function PricingEditor({ product, onChange }) {
     if (!file) return;
     if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type) || file.size > 2 * 1024 * 1024) return;
     const reader = new FileReader();
-    reader.onload = () => update(offerIndex, { configurationImage: { id: crypto.randomUUID(), name: file.name, type: file.type, size: file.size, data: String(reader.result) } });
+    reader.onload = () => update(offerIndex, { configurationImage: { id: randomUUID(), name: file.name, type: file.type, size: file.size, data: String(reader.result) } });
     reader.readAsDataURL(file);
     event.target.value = '';
   };
@@ -722,3 +722,4 @@ export default function ConfigurableProductsPreview() {
     {editing && <ProductEditor product={editing} categories={categories} onCategoriesChanged={setCategories} onClose={() => setEditing(null)} onSaved={(saved) => { setProducts((items) => saved.id && items.some((item) => item.id === saved.id) ? items.map((item) => item.id === saved.id ? saved : item) : [saved, ...items]); setEditing(null); load(); setMessage('Prodotto salvato nel database.'); }} />}
   </div>;
 }
+import { randomUUID } from '../../uuid';

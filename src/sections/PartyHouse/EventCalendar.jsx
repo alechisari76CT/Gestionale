@@ -29,6 +29,7 @@ import {
 import { synchronizeEventWarehouse } from '../../eventWarehouse';
 import { ClientModal } from './index';
 import InvitationEditor from './InvitationEditor';
+import { randomUUID } from '../../uuid';
 
 const rooms = ['Fenice', 'Event'];
 const weekDays = ['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom'];
@@ -2071,7 +2072,7 @@ export function BookingModal({ date: initialDate, room: initialRoom, start: init
         return;
       }
       setExtras((items) => [...items, {
-        rowId: crypto.randomUUID(),
+        rowId: randomUUID(),
         source: 'manual',
         itemId: '',
         name: manualExtra.trim(),
@@ -2105,7 +2106,7 @@ export function BookingModal({ date: initialDate, room: initialRoom, start: init
       return;
     }
     setExtras((current) => [...current, {
-      rowId: crypto.randomUUID(),
+      rowId: randomUUID(),
       source: extraSource,
       itemId: item.id,
       name: extraSource === 'listino' ? item.article : (item.subcategory || item.service),
@@ -2404,7 +2405,7 @@ export function BookingModal({ date: initialDate, room: initialRoom, start: init
                     const catalogItem = [...listino, ...externalServices].find((entry) => entry.id === allocation.sourceId);
                     if (!quantity || !catalogItem) return null;
                     return {
-                      rowId: crypto.randomUUID(),
+                      rowId: randomUUID(),
                       source: catalogItem.article ? 'listino' : 'external',
                       itemId: allocation.sourceId,
                       name: allocation.name,
@@ -2636,7 +2637,7 @@ export function BookingModal({ date: initialDate, room: initialRoom, start: init
                   <input type="date" value={newDeposit.date} onChange={(event) => setNewDeposit({ ...newDeposit, date: event.target.value })} aria-label="Data acconto" />
                   <select value={newDeposit.destination} onChange={(event) => setNewDeposit({ ...newDeposit, destination: event.target.value })} aria-label="Destinazione acconto"><option>Contanti</option><option>Banca</option><option>Altro</option></select>
                   <input value={newDeposit.notes} onChange={(event) => setNewDeposit({ ...newDeposit, notes: event.target.value })} placeholder="Nota" aria-label="Nota acconto" />
-                  <button type="button" className="secondary-button" disabled={!newDeposit.amount} onClick={() => { setDeposits((items) => [...items, { id: crypto.randomUUID(), ...newDeposit, amount: Number(newDeposit.amount) }]); setNewDeposit({ amount: '', date: getLocalDateKey(), notes: '', destination: 'Cassa' }); }}><Plus size={14} /> Aggiungi</button>
+                  <button type="button" className="secondary-button" disabled={!newDeposit.amount} onClick={() => { setDeposits((items) => [...items, { id: randomUUID(), ...newDeposit, amount: Number(newDeposit.amount) }]); setNewDeposit({ amount: '', date: getLocalDateKey(), notes: '', destination: 'Cassa' }); }}><Plus size={14} /> Aggiungi</button>
                 </div>
                 {deposits.map((deposit) => <div className="deposit-row" key={deposit.id}><span>{new Date(`${deposit.date}T12:00:00`).toLocaleDateString('it-IT')}</span><strong>{money(deposit.amount)}</strong><span className={`payment-destination ${String(deposit.destination || 'Contanti').toLowerCase()}`}>{deposit.destination === 'Cassa' ? 'Contanti' : deposit.destination || 'Contanti'}</span><small>{deposit.notes || '—'}</small><button type="button" onClick={() => { if (window.confirm(`Rimuovere l’acconto di ${money(deposit.amount)}?`)) setDeposits((items) => items.filter((item) => item.id !== deposit.id)); }} aria-label="Rimuovi acconto"><Trash2 size={13} /></button></div>)}
                 <div className="balance-row"><span>Rimanenza a saldo</span><strong>{money(balance)}</strong></div>
@@ -2688,7 +2689,7 @@ export function BookingModal({ date: initialDate, room: initialRoom, start: init
               {loadedServiceLines.length > 0 && <div className="loaded-cost-lines service-lines"><div className="service-lines-heading"><span>Servizi caricati</span><button type="button" onClick={() => setEditingServiceCosts((value) => !value)}>{editingServiceCosts ? 'Fine' : 'Modifica costi'}</button></div>{loadedServiceLines.map((line) => <div key={line.key}><strong>{line.group}</strong><small>{line.category} · {quantityText(line.quantity)} {line.unit || ''}</small>{editingServiceCosts ? <label className="manual-service-cost">Costo <input type="number" min="0" step="0.01" value={line.cost} onChange={(event) => setLoadedServiceLines((items) => items.map((item) => item.key === line.key ? { ...item, cost: Number(event.target.value), manual: true } : item))} /></label> : <b>{money(line.cost)}{line.manual && <small>modificato</small>}</b>}</div>)}</div>}
               <div className="additional-costs-editor">
                 <span className="event-section-title">Costi extra</span>
-                <div className="additional-cost-add"><input value={newAdditionalCost.name} onChange={(event) => setNewAdditionalCost((current) => ({ ...current, name: event.target.value }))} placeholder="Descrizione costo" aria-label="Descrizione costo extra" /><select value={newAdditionalCost.category} onChange={(event) => setNewAdditionalCost((current) => ({ ...current, category: event.target.value }))} aria-label="Categoria costo extra"><option>Catering</option><option>Animazione</option><option>Altro</option></select><input type="number" min="0.01" step="0.01" value={newAdditionalCost.amount} onChange={(event) => setNewAdditionalCost((current) => ({ ...current, amount: event.target.value }))} placeholder="Importo" aria-label="Importo costo extra" /><button className="secondary-button" type="button" disabled={!newAdditionalCost.name.trim() || !Number(newAdditionalCost.amount)} onClick={() => { setAdditionalCosts((items) => [...items, { id: crypto.randomUUID(), ...newAdditionalCost, amount: Number(newAdditionalCost.amount) }]); setNewAdditionalCost({ name: '', category: 'Altro', amount: '' }); }}><Plus size={15} /> Aggiungi</button></div>
+                <div className="additional-cost-add"><input value={newAdditionalCost.name} onChange={(event) => setNewAdditionalCost((current) => ({ ...current, name: event.target.value }))} placeholder="Descrizione costo" aria-label="Descrizione costo extra" /><select value={newAdditionalCost.category} onChange={(event) => setNewAdditionalCost((current) => ({ ...current, category: event.target.value }))} aria-label="Categoria costo extra"><option>Catering</option><option>Animazione</option><option>Altro</option></select><input type="number" min="0.01" step="0.01" value={newAdditionalCost.amount} onChange={(event) => setNewAdditionalCost((current) => ({ ...current, amount: event.target.value }))} placeholder="Importo" aria-label="Importo costo extra" /><button className="secondary-button" type="button" disabled={!newAdditionalCost.name.trim() || !Number(newAdditionalCost.amount)} onClick={() => { setAdditionalCosts((items) => [...items, { id: randomUUID(), ...newAdditionalCost, amount: Number(newAdditionalCost.amount) }]); setNewAdditionalCost({ name: '', category: 'Altro', amount: '' }); }}><Plus size={15} /> Aggiungi</button></div>
                 {additionalCosts.map((cost) => <div className="additional-cost-row" key={cost.id}><strong>{cost.name}</strong><small>{cost.category}</small><input type="number" min="0" step="0.01" value={cost.amount} onChange={(event) => setAdditionalCosts((items) => items.map((item) => item.id === cost.id ? { ...item, amount: Number(event.target.value) } : item))} aria-label={`Importo ${cost.name}`} /><button type="button" onClick={() => { if (window.confirm(`Rimuovere il costo "${cost.name}"?`)) setAdditionalCosts((items) => items.filter((item) => item.id !== cost.id)); }} aria-label={`Rimuovi ${cost.name}`}><Trash2 size={14} /></button></div>)}
               </div>
               <div className="event-cost-summary"><span>Riepilogo costi</span><div><small>Magazzino</small><strong>{money(warehouseCost)}</strong></div><div><small>Catering</small><strong>{money(serviceCosts.catering)}</strong></div><div><small>Animazione</small><strong>{money(serviceCosts.animation)}</strong></div><div><small>Altro</small><strong>{money(serviceCosts.other)}</strong></div><div><small>Totale costi</small><strong>{money(recalculatedTotalCosts)}</strong></div><div className="first-margin"><small>Primo margine</small><strong>{money(firstMargin)}</strong></div></div>
@@ -2837,7 +2838,7 @@ export function BookingModal({ date: initialDate, room: initialRoom, start: init
               window.alert(`Giacenza insufficiente. Disponibili: ${available}`);
               return;
             }
-            setWarehouseLoads((items) => [...items, { id: crypto.randomUUID(), productId: product.id, code: product.code, description: product.description, quantity: Number(warehouseQuantity), unitCost: Number(product.price) }]);
+            setWarehouseLoads((items) => [...items, { id: randomUUID(), productId: product.id, code: product.code, description: product.description, quantity: Number(warehouseQuantity), unitCost: Number(product.price) }]);
             setWarehousePicker('');
             setWarehouseQuantity(1);
           }}><Plus size={15} /> Aggiungi</button></div>
@@ -2846,7 +2847,7 @@ export function BookingModal({ date: initialDate, room: initialRoom, start: init
           <div className="modal-actions"><button className="primary-button" type="button" onClick={() => { setWarehouseUnloadConfirmed(true); setEventActionMessage('Scarico magazzino confermato. Salva l’evento per confermare il movimento.'); setWarehouseModal(false); }}>Conferma articoli</button></div>
         </section></div>}
         {showNewClient && <ClientModal onClose={() => setShowNewClient(false)} onSave={(client) => {
-          const saved = { ...client, id: crypto.randomUUID() };
+          const saved = { ...client, id: randomUUID() };
           const next = [...clients, saved];
           localStorage.setItem('partyhouse-clients', JSON.stringify(next));
           setClients(next);
@@ -3009,7 +3010,7 @@ function EventCalendar() {
       window.alert(`Orario non disponibile: ${conflict.reason}.`);
       return;
     }
-    const eventId = editingEvent?.id || crypto.randomUUID();
+    const eventId = editingEvent?.id || randomUUID();
     const savedEvent = editingEvent
       ? { ...editingEvent, ...details }
       : {

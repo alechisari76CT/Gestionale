@@ -25,6 +25,7 @@ import InvitationEditor from './InvitationEditor';
 import { synchronizeEventWarehouse } from '../../eventWarehouse';
 import { eventBookingType, getLocalDateKey, millisecondsUntilNextLocalMidnight, readEventBookings, readEventSettings } from '../../eventConfig';
 import { readInvitationDocuments } from '../../invitationArchive';
+import { randomUUID } from '../../uuid';
 
 const emptyClient = {
   surname: '',
@@ -318,7 +319,7 @@ function Clients() {
         item.id === editingClient.id ? { ...client, id: item.id } : item
       )));
     } else {
-      setClients((current) => [...current, { ...client, id: crypto.randomUUID() }]);
+      setClients((current) => [...current, { ...client, id: randomUUID() }]);
     }
     setModalOpen(false);
     setEditingClient(null);
@@ -496,7 +497,7 @@ function Listino() {
   const saveItem = (item) => {
     setItems((current) => editingItem
       ? current.map((currentItem) => currentItem.id === editingItem.id ? { ...item, id: currentItem.id } : currentItem)
-      : [...current, { ...item, id: crypto.randomUUID() }]);
+      : [...current, { ...item, id: randomUUID() }]);
     setModalOpen(false);
     setEditingItem(null);
   };
@@ -645,7 +646,7 @@ function Packages() {
       eveningExtraPrice: Number(readEventSettings().eveningExtraPrice || 0),
       eveningExtraEnabled: Boolean(form.eveningExtraEnabled),
     };
-    const savedPackage = editing ? { ...normalized, id: editing.id } : { ...normalized, id: crypto.randomUUID() };
+    const savedPackage = editing ? { ...normalized, id: editing.id } : { ...normalized, id: randomUUID() };
     setPackages((current) => editing
       ? current.map((item) => item.id === editing.id ? savedPackage : item)
       : [...current, savedPackage]);
@@ -707,7 +708,7 @@ function Packages() {
       setForm((current) => ({
         ...current,
         components: [{
-          id: crypto.randomUUID(),
+          id: randomUUID(),
           source: 'manual',
           sourceId: '',
           name: manualComponent.trim(),
@@ -738,7 +739,7 @@ function Packages() {
       setForm((current) => ({
         ...current,
         components: [{
-          id: crypto.randomUUID(),
+          id: randomUUID(),
           source: isListinoCategory ? 'listino' : 'external',
           sourceId: '',
           name: categoryName,
@@ -770,7 +771,7 @@ function Packages() {
     setForm((current) => ({
       ...current,
       components: [{
-        id: crypto.randomUUID(),
+        id: randomUUID(),
         source: componentFamily === 'other' ? 'listino' : 'external',
         sourceId: item.id,
         name: componentFamily === 'other' ? item.article : (item.subcategory || item.service),
@@ -803,7 +804,7 @@ function Packages() {
       ? externalSuppliers.find((entry) => entry.id === item.supplierId)
       : null;
     const mapped = {
-      id: crypto.randomUUID(),
+      id: randomUUID(),
       source,
       sourceId: item.id,
       name: source === 'listino' ? item.article : (item.subcategory || item.service),

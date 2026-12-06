@@ -112,7 +112,7 @@ function Suppliers({ suppliers, setSuppliers, products }) {
   const save = (supplier) => {
     setSuppliers((items) => editing
       ? items.map((item) => item.id === editing.id ? { ...supplier, id: item.id } : item)
-      : [...items, { ...supplier, id: crypto.randomUUID() }]);
+      : [...items, { ...supplier, id: randomUUID() }]);
     setModal(false);
     setEditing(null);
   };
@@ -352,7 +352,7 @@ function Products({ products, setProducts, suppliers, quantities }) {
               : history,
           };
         })
-      : [...items, { ...normalized, id: crypto.randomUUID(), priceHistory: [] }]);
+      : [...items, { ...normalized, id: randomUUID(), priceHistory: [] }]);
     setModal(false);
     setEditing(null);
   };
@@ -456,7 +456,7 @@ function Movements({ movements, setMovements, products, quantities }) {
   });
 
   const save = (movement) => {
-    setMovements((items) => [...items, { ...movement, id: crypto.randomUUID(), createdAt: new Date().toISOString() }]);
+    setMovements((items) => [...items, { ...movement, id: randomUUID(), createdAt: new Date().toISOString() }]);
     setModal(false);
   };
 
@@ -571,3 +571,4 @@ function Warehouse() {
 }
 
 export default Warehouse;
+import { randomUUID } from '../../uuid';

@@ -85,7 +85,7 @@ function Suppliers({ suppliers, setSuppliers, services, monthlyCosts, monthCount
     event.preventDefault();
     setSuppliers((items) => editing
       ? items.map((item) => item.id === editing.id ? { ...form, category: inferSupplierCategory(form), id: item.id } : item)
-      : [...items, { ...form, category: inferSupplierCategory(form), id: crypto.randomUUID() }]);
+      : [...items, { ...form, category: inferSupplierCategory(form), id: randomUUID() }]);
     setModal(false);
   };
 
@@ -178,7 +178,7 @@ function ServiceList({ category, suppliers, services, setServices, periodCost })
     };
     setServices((items) => editing
       ? items.map((item) => item.id === editing.id ? { ...normalized, id: item.id } : item)
-      : [...items, { ...normalized, id: crypto.randomUUID() }]);
+      : [...items, { ...normalized, id: randomUUID() }]);
     setModal(false);
   };
 
@@ -217,7 +217,7 @@ function ServiceList({ category, suppliers, services, setServices, periodCost })
                 <span><strong>Componibile</strong><small>Il servizio è composto da più voci con quantità e prezzo.</small></span>
               </label>
               {form.composable && <div className="composed-service-editor full-width">
-                <div className="composed-service-heading"><strong>Componenti del servizio</strong><button type="button" className="secondary-button" onClick={() => setForm({ ...form, components: [...form.components, { id: crypto.randomUUID(), description: '', quantity: 1, unit: 'pz', unitPrice: '' }] })}><Plus size={14} /> Aggiungi voce</button></div>
+                <div className="composed-service-heading"><strong>Componenti del servizio</strong><button type="button" className="secondary-button" onClick={() => setForm({ ...form, components: [...form.components, { id: randomUUID(), description: '', quantity: 1, unit: 'pz', unitPrice: '' }] })}><Plus size={14} /> Aggiungi voce</button></div>
                 {form.components.map((component) => <div className="composed-service-row" key={component.id}>
                   <label>Descrizione<input value={component.description} onChange={(event) => setForm({ ...form, components: form.components.map((item) => item.id === component.id ? { ...item, description: event.target.value } : item) })} required /></label>
                   <label>Quantità<input type="number" min="0.001" step="0.001" value={component.quantity} onChange={(event) => setForm({ ...form, components: form.components.map((item) => item.id === component.id ? { ...item, quantity: event.target.value } : item) })} required /></label>
@@ -310,3 +310,4 @@ function ExternalServices() {
 }
 
 export default ExternalServices;
+import { randomUUID } from '../../uuid';
