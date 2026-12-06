@@ -1148,8 +1148,8 @@ const resolveProductConfigurationSnapshot = async (line) => {
     } else if (check.machines.some((machine) => machine.status !== 'available') && availabilityStatus === 'available') {
       availabilityStatus = 'limited';
     }
-    const feasibility = configurationFeasibility(feasibilityChecks);
   }
+  const feasibility = configurationFeasibility(feasibilityChecks);
   const matchingRules = family.productionRules.filter((rule) =>
     family.productType === 'STANDARD'
       ? !rule.shape && !rule.material && !rule.finish && !rule.technique
@@ -2920,6 +2920,5 @@ app.put('/api/assistant/events/:id/unload', authenticate, roomAssistantOnly, asy
 
 await ensureAdmin();
 await restoreSatelliteTransferLinks();
-const path = require('path');
 
 app.listen(config.port, '0.0.0.0', () => console.log(`Gestionale API attiva su http://0.0.0.0:${config.port}`));
