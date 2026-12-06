@@ -2922,12 +2922,4 @@ await ensureAdmin();
 await restoreSatelliteTransferLinks();
 const path = require('path');
 
-// Serve i file statici del frontend compilato
-const distPath = path.join(__dirname, '../dist');
-app.use(express.static(distPath));
-
-// Qualsiasi altra rotta non-API restituisce l'index.html di React/Vite
-app.get('*', (req, res) => {
-  res.sendFile(path.join(distPath, 'index.html'));
-});
 app.listen(config.port, '0.0.0.0', () => console.log(`Gestionale API attiva su http://0.0.0.0:${config.port}`));
