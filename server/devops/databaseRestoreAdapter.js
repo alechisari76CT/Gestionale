@@ -5,7 +5,7 @@ import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
 import pg from 'pg';
 import { config } from '../config.js';
-import { pool } from '../db.js';
+import { closeApplicationPool, pool, reopenApplicationPool } from '../db.js';
 import { checksumFile, postgresDetails, restoreCommand, verifyRestoredDatabase } from './restoreTestService.js';
 
 const { Pool } = pg;
@@ -58,6 +58,28 @@ const waitForApplicationPool = async () => {
     }
   }
   throw new DatabaseRestoreAdapterError('Pool applicativo non ricollegato dopo lo switch.', 'RESTORE_POOL_RECONNECT_FAILED');
+};
+
+export const inspectProductionConnections = async (client, productionDatabase = databaseName()) => {
+  const { rows } = await client.query(
+    `select pid,datname,usename,client_addr,client_port,application_name,state,
+            backend_type,backend_start,xact_start,query_start,
+            left(query,500) as query
+     from pg_stat_activity
+     where datname=$1
+       and pid<>pg_backend_pid()
+     order by backend_start,pid`,
+    [productionDatabase],
+  );
+  return rows;
+};
+
+const logProductionConnections = (connections, reason) => {
+  console.error('Restore production database connections.', {
+    reason,
+    database: databaseName(),
+    connections,
+  });
 };
 
 const databaseInventory = async (client) => {
@@ -180,23 +202,39 @@ export async function createProductionRestoreAdapter() {
       const client = await admin.connect();
       let renamedCurrent = false;
       let activatedStage = false;
+      let applicationPoolClosed = false;
+      let applicationPoolReopened = false;
       try {
         const { rows: [lock] } = await client.query('select pg_try_advisory_lock($1::bigint) acquired', [SWITCH_LOCK_ID]);
         if (!lock?.acquired) throw new DatabaseRestoreAdapterError('Un altro switch database è attivo.', 'RESTORE_SWITCH_IN_PROGRESS');
-        const productionConnections = await client.query(
-          'select pid from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()',
-          [currentName],
-        );
-        if (productionConnections.rows.length) {
-          throw new DatabaseRestoreAdapterError(
-            `Switch annullato: ${productionConnections.rows.length} connessioni attive su ${currentName}; il database principale non viene terminato.`,
+        await closeApplicationPool();
+        applicationPoolClosed = true;
+        let productionConnections = [];
+        for (let attempt = 1; attempt <= config.deployHealthAttempts; attempt += 1) {
+          productionConnections = await inspectProductionConnections(client, currentName);
+          logProductionConnections(productionConnections, `before-switch-attempt-${attempt}`);
+          if (!productionConnections.length) break;
+          if (attempt < config.deployHealthAttempts) {
+            await new Promise((resolve) => setTimeout(resolve, config.deployHealthIntervalMs));
+          }
+        }
+        if (productionConnections.length) {
+          const details = productionConnections.map((row) =>
+            `pid=${row.pid} user=${row.usename} addr=${row.client_addr || 'locale'}:${row.client_port || '-'} state=${row.state} app=${row.application_name || '-'} backend=${row.backend_type}`
+          ).join('; ');
+          const error = new DatabaseRestoreAdapterError(
+            `Switch annullato: ${productionConnections.length} connessioni attive su ${currentName}; il database principale non viene terminato. ${details}`,
             'RESTORE_PRODUCTION_CONNECTIONS_ACTIVE',
           );
+          error.connections = productionConnections;
+          throw error;
         }
         await client.query(`alter database ${quoteName(currentName)} rename to ${quoteName(recoveryName)}`);
         renamedCurrent = true;
         await client.query(`alter database ${quoteName(stageName)} rename to ${quoteName(currentName)}`);
         activatedStage = true;
+        reopenApplicationPool();
+        applicationPoolReopened = true;
         await waitForApplicationPool();
         return { currentName, recoveryName, stageName, switchedAt: new Date().toISOString() };
       } catch (error) {
@@ -216,6 +254,9 @@ export async function createProductionRestoreAdapter() {
         }
         throw error;
       } finally {
+        if (applicationPoolClosed && !applicationPoolReopened) {
+          try { reopenApplicationPool(); } catch {}
+        }
         await client.query('select pg_advisory_unlock($1::bigint)', [SWITCH_LOCK_ID]).catch(() => {});
         client.release();
         await admin.end();
@@ -246,20 +287,26 @@ export async function createProductionRestoreAdapter() {
       const admin = controlPool();
       const client = await admin.connect();
       let currentRenamed = false;
+      let applicationPoolClosed = false;
+      let applicationPoolReopened = false;
       try {
-        const productionConnections = await client.query(
-          'select pid from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()',
-          [currentName],
-        );
-        if (productionConnections.rows.length) {
-          throw new DatabaseRestoreAdapterError(
-            `Recovery annullato: ${productionConnections.rows.length} connessioni attive su ${currentName}; il database principale non viene terminato.`,
+        await closeApplicationPool();
+        applicationPoolClosed = true;
+        const productionConnections = await inspectProductionConnections(client, currentName);
+        logProductionConnections(productionConnections, 'before-recovery-switch');
+        if (productionConnections.length) {
+          const error = new DatabaseRestoreAdapterError(
+            `Recovery annullato: ${productionConnections.length} connessioni attive su ${currentName}; il database principale non viene terminato.`,
             'RESTORE_PRODUCTION_CONNECTIONS_ACTIVE',
           );
+          error.connections = productionConnections;
+          throw error;
         }
         await client.query(`alter database ${quoteName(currentName)} rename to ${quoteName(failedName)}`);
         currentRenamed = true;
         await client.query(`alter database ${quoteName(recoveryStage)} rename to ${quoteName(currentName)}`);
+        reopenApplicationPool();
+        applicationPoolReopened = true;
         await waitForApplicationPool();
         return { currentName, failedName, recoveredFrom: recoveryStage };
       } catch (error) {
@@ -274,6 +321,9 @@ export async function createProductionRestoreAdapter() {
         }
         throw error;
       } finally {
+        if (applicationPoolClosed && !applicationPoolReopened) {
+          try { reopenApplicationPool(); } catch {}
+        }
         client.release();
         await admin.end();
       }

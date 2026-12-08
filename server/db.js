@@ -2,7 +2,29 @@ import pg from 'pg';
 import { config } from './config.js';
 
 const { Pool } = pg;
-export const pool = new Pool({ connectionString: config.databaseUrl });
+export let pool = new Pool({ connectionString: config.databaseUrl });
+const attachPoolErrorHandler = (activePool) => {
+  activePool.on('error', (error) => {
+    console.error('Connessione PostgreSQL inattesa terminata.', {
+      code: error.code,
+      message: error.message,
+      database: error.database || null,
+      processId: error.processId || error.pid || null,
+    });
+  });
+};
+attachPoolErrorHandler(pool);
+
+export const closeApplicationPool = async () => {
+  const active = pool;
+  await active.end();
+};
+
+export const reopenApplicationPool = () => {
+  pool = new Pool({ connectionString: config.databaseUrl });
+  attachPoolErrorHandler(pool);
+  return pool;
+};
 
 const safeDatabaseIdentifier = (name) => {
   if (!/^[a-z0-9_]+$/i.test(name)) throw new Error(`Nome database non autorizzato: ${name}`);
