@@ -250,6 +250,31 @@ const reconcileControlState = async (state, { maintenanceActive }) => {
       );
     }
     const job = state.job;
+    const { rows: activeJobs } = await client.query(
+      `select id,type,environment,status,correlation_id
+       from devops_jobs
+       where environment=$1 and status in ('running','rolling_back') and id<>$2
+       order by created_at`,
+      [job.environment, job.id],
+    );
+    console.error('Restore control-state reconciliation.', {
+      candidate: {
+        jobId: job.id,
+        software: job.type,
+        environment: job.environment,
+        status: activeJobs.length ? 'queued' : job.status,
+        active: !activeJobs.length,
+        correlationId: job.correlation_id,
+      },
+      activeSoftwareJobs: activeJobs.map((activeJob) => ({
+        jobId: activeJob.id,
+        software: activeJob.type,
+        environment: activeJob.environment,
+        status: activeJob.status,
+        active: true,
+        correlationId: activeJob.correlation_id,
+      })),
+    });
     await client.query('delete from devops_job_events where job_id=$1', [job.id]);
     await client.query(
       `insert into devops_jobs
@@ -261,7 +286,8 @@ const reconcileControlState = async (state, { maintenanceActive }) => {
          current_step=excluded.current_step,preview=excluded.preview,result=excluded.result,
          error_code=excluded.error_code,error_message=excluded.error_message,updated_at=now()`,
       [
-        job.id, job.type, job.environment, job.release_id, job.previous_release_id, job.status, job.risk_level,
+        job.id, job.type, job.environment, job.release_id, job.previous_release_id,
+        activeJobs.length ? 'queued' : job.status, job.risk_level,
         job.progress_percent, job.current_step, null, job.correlation_id, job.preview, job.result, job.error_code,
         job.error_message, job.started_at, job.completed_at, job.created_at, job.updated_at,
       ],

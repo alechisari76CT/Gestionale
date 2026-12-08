@@ -178,6 +178,37 @@ export async function restoreIncomingSynchronizationArchive({ body, checksumSha2
   const preventive = await runVerifiedBackup(user);
   const imported = await createIncomingArchiveBackup({ body, checksumSha256, fileName, user });
   const correlationId = randomUUID();
+  const activeJobs = await pool.query(
+    `select id,type,environment,status,correlation_id
+     from devops_jobs
+     where environment=$1 and status in ('running','rolling_back')
+     order by created_at`,
+    [config.appEnvironment],
+  );
+  console.error('Synchronization restore job creation.', {
+    candidate: {
+      type: 'restore_database',
+      environment: config.appEnvironment,
+      status: 'running',
+      active: true,
+      correlationId,
+    },
+    activeSoftwareJobs: activeJobs.rows.map((job) => ({
+      jobId: job.id,
+      software: job.type,
+      environment: job.environment,
+      status: job.status,
+      active: true,
+      correlationId: job.correlation_id,
+    })),
+  });
+  if (activeJobs.rows.length) {
+    throw new SynchronizationError(
+      `Creazione restore annullata: esiste già un job attivo ${activeJobs.rows[0].type} (${activeJobs.rows[0].id}).`,
+      409,
+      'SYNC_ACTIVE_JOB_CONFLICT',
+    );
+  }
   const { rows: [job] } = await pool.query(
     `insert into devops_jobs
       (type,environment,status,risk_level,user_id,correlation_id,preview,current_step,started_at)

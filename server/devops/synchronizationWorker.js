@@ -91,13 +91,52 @@ const storeResult = async (job, status, details = {}) => {
   );
 };
 
-const activateIncomingArchive = async ({ body, checksumSha256, user }) => {
+const activateIncomingArchive = async ({ body, checksumSha256, user, synchronizationJobId }) => {
   const imported = await createIncomingArchiveBackup({ body, checksumSha256, user });
   const { rows: [admin] } = await pool.query(
     "select id,username,display_name,role from users where active and role in ('admin','super_admin') order by id limit 1",
   );
   const actor = admin || user;
   const correlationId = randomUUID();
+  const { rows: activeJobs } = await pool.query(
+    `select id,type,environment,status,correlation_id
+     from devops_jobs
+     where environment=$1 and status in ('running','rolling_back')
+     order by created_at`,
+    [config.appEnvironment],
+  );
+  console.error('Synchronization restore job creation.', {
+    candidate: {
+      software: 'restore_database',
+      environment: config.appEnvironment,
+      status: 'running',
+      active: true,
+      correlationId,
+    },
+    parentJobId: synchronizationJobId,
+    activeSoftwareJobs: activeJobs.map((job) => ({
+      jobId: job.id,
+      software: job.type,
+      environment: job.environment,
+      status: job.status,
+      active: true,
+      correlationId: job.correlation_id,
+    })),
+  });
+  if (activeJobs.some((job) => job.id !== synchronizationJobId)) {
+    const conflict = activeJobs.find((job) => job.id !== synchronizationJobId);
+    throw new Error(
+      `Creazione restore annullata: job ${conflict.type} ${conflict.id} già attivo in ${conflict.environment}.`,
+    );
+  }
+  if (synchronizationJobId) {
+    await pool.query(
+      `update devops_jobs
+       set status='queued',updated_at=now()
+       where id=$1 and status in ('running','rolling_back')`,
+      [synchronizationJobId],
+    );
+  }
   const { rows: [restoreJob] } = await pool.query(
     `insert into devops_jobs
       (type,environment,status,risk_level,user_id,correlation_id,preview,current_step,started_at)
@@ -232,7 +271,12 @@ const run = async () => {
       const remoteChecksum = String(response.headers['x-sync-checksum'] || '');
       if (checksum(response.buffer) !== remoteChecksum) throw new Error('Il checksum degli archivi online non è coerente.');
       await addSynchronizationEvent(jobId, 'archive_restore', 'info', 'Importazione controllata degli archivi sul PC.', 65);
-      const restored = await activateIncomingArchive({ body: response.buffer, checksumSha256: remoteChecksum, user });
+      const restored = await activateIncomingArchive({
+        body: response.buffer,
+        checksumSha256: remoteChecksum,
+        user,
+        synchronizationJobId: jobId,
+      });
       await ensureSynchronizationJobAfterRestore(row);
       result = { preventiveBackupId: preventive.backup.id, ...restored };
     } else {
