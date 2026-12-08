@@ -343,13 +343,32 @@ export const cleanupTemporaryDatabase = async (testId, databaseName) => {
     throw new RestoreTestServiceError('Cleanup del database produzione vietato.', 500, 'RESTORE_TEST_PRODUCTION_DATABASE_PROTECTED');
   }
   await pool.query('update devops_restore_tests set cleanup_started_at=coalesce(cleanup_started_at,now()) where id=$1', [testId]);
-  const { rows: [terminated] } = await pool.query(
+  const { rows: connections } = await pool.query(
+    `select pid,datname,application_name
+     from pg_stat_activity
+     where datname=$1
+       and datname<>current_database()
+       and datname<>$2
+       and pid<>pg_backend_pid()`,
+    [databaseName, productionDatabaseName()],
+  );
+  console.error('Restore test database connections.', {
+    database: databaseName,
+    productionDatabase: productionDatabaseName(),
+    connections: connections.map(({ pid, datname, application_name: applicationName }) => ({
+      pid,
+      database: datname,
+      application: applicationName || null,
+    })),
+  });
+  await pool.query(
     `select pg_terminate_backend(pid)
      from pg_stat_activity
      where datname=$1
        and datname<>current_database()
+       and datname<>$2
        and pid<>pg_backend_pid()`,
-    [databaseName],
+    [databaseName, productionDatabaseName()],
   );
   if (databaseName === productionDatabaseName()) {
     throw new RestoreTestServiceError('Terminazione del database produzione vietata.', 500, 'RESTORE_TEST_PRODUCTION_DATABASE_PROTECTED');

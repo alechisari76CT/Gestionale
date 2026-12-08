@@ -148,7 +148,15 @@ const main = async () => {
     try {
       const { rows: [lock] } = await client.query('select pg_try_advisory_lock(817246391031::bigint) acquired');
       if (!lock?.acquired) throw new Error('È già in corso un import locale.');
-      await client.query('select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()', [databaseName]);
+      const { rows: activeConnections } = await client.query(
+        'select pid,datname from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()',
+        [databaseName],
+      );
+      if (activeConnections.length) {
+        throw new Error(
+          `Import annullato: ${activeConnections.length} connessioni attive sul database configurato ${databaseName}; nessuna connessione è stata terminata.`,
+        );
+      }
       await client.query(`alter database ${quoteIdentifier(databaseName)} rename to ${quoteIdentifier(previousName)}`);
       currentRenamed = true;
       await client.query(`alter database ${quoteIdentifier(stageName)} rename to ${quoteIdentifier(databaseName)}`);
@@ -177,7 +185,11 @@ const main = async () => {
     }, null, 2));
   } catch (error) {
     if (currentRenamed && stageActivated) {
-      await adminPool.query('select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()', [databaseName]).catch(() => {});
+      const { rows: activeConnections } = await adminPool.query(
+        'select pid,datname from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()',
+        [databaseName],
+      ).catch(() => ({ rows: [] }));
+      if (activeConnections.length) throw new Error('Recovery import annullato: il database principale ha connessioni attive.');
       await adminPool.query(`alter database ${quoteIdentifier(databaseName)} rename to ${quoteIdentifier(`failed_${id}`.slice(0, 63))}`).catch(() => {});
       await adminPool.query(`alter database ${quoteIdentifier(previousName)} rename to ${quoteIdentifier(databaseName)}`).catch(() => {});
       console.error('Import locale fallito: database locale precedente ripristinato.');

@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isRestoreBackupEligible } from './databaseRestoreService.js';
-import { createRestoreSimulationAdapter, isManagedRestoreDatabaseName } from './databaseRestoreAdapter.js';
+import {
+  createRestoreSimulationAdapter,
+  isManagedRestoreDatabaseName,
+  terminateManagedDatabaseBackends,
+} from './databaseRestoreAdapter.js';
 
 const eligible = {
   status: 'completed',
@@ -56,4 +60,15 @@ test('managed database names never authorize arbitrary or production database na
   assert.equal(isManagedRestoreDatabaseName('postgres'), false);
   assert.equal(isManagedRestoreDatabaseName('gestionale'), false);
   assert.equal(isManagedRestoreDatabaseName('../postgres'), false);
+});
+
+test('managed backend termination never targets the configured production database', async () => {
+  await assert.rejects(
+    terminateManagedDatabaseBackends(
+      { query: async () => ({ rows: [] }) },
+      'gestionale',
+      { productionDatabase: 'gestionale' },
+    ),
+    (error) => error.code === 'RESTORE_TERMINATE_PRODUCTION_FORBIDDEN',
+  );
 });

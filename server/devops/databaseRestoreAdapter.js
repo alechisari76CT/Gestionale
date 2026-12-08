@@ -65,6 +65,43 @@ const databaseInventory = async (client) => {
   return new Set(rows.map((row) => row.datname));
 };
 
+export const terminateManagedDatabaseBackends = async (
+  client,
+  targetDatabase,
+  { productionDatabase = databaseName(), reason = 'managed-database-cleanup' } = {},
+) => {
+  if (targetDatabase === productionDatabase || !isManagedRestoreDatabaseName(targetDatabase)) {
+    throw new DatabaseRestoreAdapterError(
+      `Terminate backend vietato sul database ${targetDatabase}.`,
+      'RESTORE_TERMINATE_PRODUCTION_FORBIDDEN',
+    );
+  }
+  const { rows } = await client.query(
+    `select pid,datname,usename,application_name
+     from pg_stat_activity
+     where datname=$1
+       and datname<>$2
+       and pid<>pg_backend_pid()`,
+    [targetDatabase, productionDatabase],
+  );
+  console.error('Restore managed database connections.', {
+    reason,
+    database: targetDatabase,
+    productionDatabase,
+    connections: rows.map(({ pid, datname, application_name: applicationName }) => ({
+      pid,
+      database: datname,
+      application: applicationName || null,
+    })),
+  });
+  if (!rows.length) return [];
+  const { rows: terminated } = await client.query(
+    'select pid,pg_terminate_backend(pid) as terminated from pg_stat_activity where pid=any($1::int[]) and datname=$2 and datname<>$3',
+    [rows.map((row) => row.pid), targetDatabase, productionDatabase],
+  );
+  return terminated;
+};
+
 const restoreProductionNameInvariant = async (client, {
   productionName,
   fallbackName,
@@ -146,7 +183,16 @@ export async function createProductionRestoreAdapter() {
       try {
         const { rows: [lock] } = await client.query('select pg_try_advisory_lock($1::bigint) acquired', [SWITCH_LOCK_ID]);
         if (!lock?.acquired) throw new DatabaseRestoreAdapterError('Un altro switch database è attivo.', 'RESTORE_SWITCH_IN_PROGRESS');
-        await client.query('select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()', [currentName]);
+        const productionConnections = await client.query(
+          'select pid from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()',
+          [currentName],
+        );
+        if (productionConnections.rows.length) {
+          throw new DatabaseRestoreAdapterError(
+            `Switch annullato: ${productionConnections.rows.length} connessioni attive su ${currentName}; il database principale non viene terminato.`,
+            'RESTORE_PRODUCTION_CONNECTIONS_ACTIVE',
+          );
+        }
         await client.query(`alter database ${quoteName(currentName)} rename to ${quoteName(recoveryName)}`);
         renamedCurrent = true;
         await client.query(`alter database ${quoteName(stageName)} rename to ${quoteName(currentName)}`);
@@ -201,7 +247,16 @@ export async function createProductionRestoreAdapter() {
       const client = await admin.connect();
       let currentRenamed = false;
       try {
-        await client.query('select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()', [currentName]);
+        const productionConnections = await client.query(
+          'select pid from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()',
+          [currentName],
+        );
+        if (productionConnections.rows.length) {
+          throw new DatabaseRestoreAdapterError(
+            `Recovery annullato: ${productionConnections.rows.length} connessioni attive su ${currentName}; il database principale non viene terminato.`,
+            'RESTORE_PRODUCTION_CONNECTIONS_ACTIVE',
+          );
+        }
         await client.query(`alter database ${quoteName(currentName)} rename to ${quoteName(failedName)}`);
         currentRenamed = true;
         await client.query(`alter database ${quoteName(recoveryStage)} rename to ${quoteName(currentName)}`);
@@ -232,7 +287,9 @@ export async function createProductionRestoreAdapter() {
     async cleanupFailed(stageName) {
       if (!stageName || !isManagedRestoreDatabaseName(stageName)) return;
       const admin = controlPool();
-      await admin.query('select pg_terminate_backend(pid) from pg_stat_activity where datname=$1 and pid<>pg_backend_pid()', [stageName]).catch(() => {});
+      await terminateManagedDatabaseBackends(admin, stageName, {
+        reason: 'cleanup-failed-stage',
+      }).catch(() => {});
       await admin.query(`drop database if exists ${quoteName(stageName)}`).catch(() => {});
       await admin.end();
     },
