@@ -56,6 +56,34 @@ test('Docker pg_dump is selected for a mismatched host client', async () => {
   );
 });
 
+test('Docker pg_restore is selected for the same version when the host client is older', async () => {
+  const command = await resolvePostgresCommand({
+    tool: 'pg_restore',
+    serverVersion: '17.12',
+    toolPath: '/usr/bin/pg_restore',
+    databaseUrl: 'postgresql://gestionale:gestionale@127.0.0.1:5432/gestionale',
+    hostVersion: 'pg_restore (PostgreSQL) 16.16',
+    containers: [{ name: 'gestionale-postgres-1', image: 'postgres:17' }],
+    containerPortMatches: async () => true,
+    dockerExec: async () => 'pg_restore (PostgreSQL) 17.12',
+  });
+  assert.equal(command.mode, 'docker');
+  assert.equal(command.container, 'gestionale-postgres-1');
+  assert.deepEqual(
+    commandArguments(command, 'pg_restore', ['--list', '-']),
+    [
+      'exec', '-i',
+      '-e', 'PGPASSWORD',
+      '-e', 'PGUSER',
+      '-e', 'PGDATABASE',
+      'gestionale-postgres-1',
+      'pg_restore',
+      '--list',
+      '-',
+    ],
+  );
+});
+
 test('mismatched host and Docker clients fail explicitly', async () => {
   await assert.rejects(
     resolvePostgresCommand({
