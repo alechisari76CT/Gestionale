@@ -352,3 +352,35 @@ export async function getSynchronizationStatus(requestHost = '') {
   };
 }
 
+export async function ensureSynchronizationJobAfterRestore(originalJob, db = pool) {
+  const { rows: [existing] } = await db.query(
+    'select id from devops_jobs where id=$1',
+    [originalJob.id],
+  );
+  if (existing) return { restored: false, jobId: originalJob.id };
+  await db.query(
+    `insert into devops_jobs
+      (id,type,environment,status,risk_level,progress_percent,current_step,user_id,correlation_id,
+       preview,result,error_code,error_message,started_at,completed_at,created_at,updated_at)
+     values ($1,$2,$3,$4,$5,$6,$7,null,$8,$9,$10,$11,$12,$13,$14,$15,now())`,
+    [
+      originalJob.id,
+      originalJob.type,
+      originalJob.environment,
+      originalJob.status,
+      originalJob.risk_level,
+      originalJob.progress_percent,
+      originalJob.current_step,
+      originalJob.correlation_id,
+      originalJob.preview || {},
+      originalJob.result || {},
+      originalJob.error_code || null,
+      originalJob.error_message || null,
+      originalJob.started_at || null,
+      originalJob.completed_at || null,
+      originalJob.created_at || new Date(),
+    ],
+  );
+  return { restored: true, jobId: originalJob.id };
+}
+

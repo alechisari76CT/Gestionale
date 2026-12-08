@@ -10,7 +10,12 @@ import { spawn } from 'node:child_process';
 import { config } from '../config.js';
 import { pool } from '../db.js';
 import { previewLocalPublish, publishLocalSoftware } from './localPublishService.js';
-import { createIncomingArchiveBackup, addSynchronizationEvent, runVerifiedBackup } from './synchronizationService.js';
+import {
+  createIncomingArchiveBackup,
+  addSynchronizationEvent,
+  ensureSynchronizationJobAfterRestore,
+  runVerifiedBackup,
+} from './synchronizationService.js';
 import { receiveAndDeployPackage, requestPackageUploadTicket } from './packageUploadService.js';
 import { createProductionAdapter } from './deployAdapter.js';
 import { runDatabaseRestoreJob } from './databaseRestoreService.js';
@@ -119,30 +124,6 @@ const activateIncomingArchive = async ({ body, checksumSha256, user }) => {
   }
   return { backupId: imported.backup.id, restoreJobId: restoreJob.id, result: final.result || {} };
 }
-
-const ensureSynchronizationJobAfterRestore = async (originalJob) => {
-  const { rows: [existing] } = await pool.query('select id from devops_jobs where id=$1', [originalJob.id]);
-  if (existing) return;
-  await pool.query(
-    `insert into devops_jobs
-      (id,type,environment,status,risk_level,progress_percent,current_step,user_id,correlation_id,
-       preview,result,error_code,error_message,started_at,completed_at,created_at,updated_at)
-     values ($1,$2,$3,'running',$4,$5,$6,null,$7,$8,$9,null,null,$10,null,$11,now())`,
-    [
-      originalJob.id,
-      originalJob.type,
-      originalJob.environment,
-      originalJob.risk_level,
-      originalJob.progress_percent,
-      originalJob.current_step,
-      originalJob.correlation_id,
-      originalJob.preview,
-      originalJob.result,
-      originalJob.started_at,
-      originalJob.created_at,
-    ],
-  );
-};
 
 const restartLocalBackend = async () => {
   if (config.appEnvironment === 'production') return;
@@ -270,6 +251,23 @@ const run = async () => {
       metadata: { jobId, operation, result },
     });
   } catch (error) {
+    const parentRecovery = await ensureSynchronizationJobAfterRestore(row).catch((recoveryError) => {
+      console.error('Ripristino job padre sincronizzazione fallito.', {
+        jobId: row.id,
+        code: recoveryError.code || 'SYNC_PARENT_RESTORE_FAILED',
+        message: recoveryError.message,
+      });
+      return null;
+    });
+    if (parentRecovery?.restored) {
+      await addSynchronizationEvent(
+        jobId,
+        'parent_job_recovered',
+        'warning',
+        `Job sincronizzazione ${jobId} ricostruito dopo il cambio database.`,
+        95,
+      ).catch(() => {});
+    }
     await addSynchronizationEvent(jobId, 'failed', 'error', error.message || 'Sincronizzazione fallita.', 100).catch(() => {});
     await storeResult(row, 'failed', {
       errorCode: error.code || 'SYNC_FAILED',

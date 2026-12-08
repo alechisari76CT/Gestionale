@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   SYNCHRONIZATION_TIMEOUT_MS,
   SYNCHRONIZATION_TYPES,
+  ensureSynchronizationJobAfterRestore,
   isSynchronizationLocalRequest,
 } from './synchronizationService.js';
 
@@ -25,5 +26,52 @@ test('synchronization runs can start only from a local backend host', () => {
   assert.equal(isSynchronizationLocalRequest('[::1]:3001'), true);
   assert.equal(isSynchronizationLocalRequest('partyservice.it'), false);
   assert.equal(isSynchronizationLocalRequest('127.0.0.1.example.com'), false);
+});
+
+test('missing synchronization parent is restored before post-switch events', async () => {
+  const inserted = [];
+  const missingParentDb = {
+    async query(sql, params) {
+      if (sql.includes('select id from devops_jobs')) return { rows: [] };
+      inserted.push({ sql, params });
+      return { rows: [] };
+    },
+  };
+  const job = {
+    id: '12345678-1234-1234-1234-123456789abc',
+    type: 'sync_archives_server_to_pc',
+    environment: 'development',
+    status: 'running',
+    risk_level: 'critical',
+    progress_percent: 65,
+    current_step: 'archive_restore',
+    correlation_id: '22345678-1234-1234-1234-123456789abc',
+    preview: { kind: 'archives', direction: 'server-to-pc' },
+    result: {},
+    error_code: null,
+    error_message: null,
+    started_at: new Date(),
+    completed_at: null,
+    created_at: new Date(),
+  };
+  const result = await ensureSynchronizationJobAfterRestore(job, missingParentDb);
+  assert.deepEqual(result, { restored: true, jobId: job.id });
+  assert.equal(inserted.length, 1);
+  assert.match(inserted[0].sql, /insert into devops_jobs/i);
+  assert.equal(inserted[0].params[0], job.id);
+});
+
+test('existing synchronization parent is not duplicated after restore', async () => {
+  let insertAttempted = false;
+  const existingParentDb = {
+    async query(sql) {
+      if (sql.includes('select id from devops_jobs')) return { rows: [{ id: 'parent-id' }] };
+      insertAttempted = true;
+      return { rows: [] };
+    },
+  };
+  const result = await ensureSynchronizationJobAfterRestore({ id: 'parent-id' }, existingParentDb);
+  assert.deepEqual(result, { restored: false, jobId: 'parent-id' });
+  assert.equal(insertAttempted, false);
 });
 
