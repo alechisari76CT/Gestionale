@@ -20,7 +20,12 @@ export class DatabaseRestoreAdapterError extends Error {
 }
 
 const safePrefix = (value) => String(value).replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase();
-export const databaseName = () => new URL(config.databaseUrl).pathname.replace(/^\//, '');
+export const databaseName = () => {
+  const configured = new URL(config.databaseUrl).pathname.replace(/^\//, '');
+  return ['postgres', 'template0', 'template1'].includes(configured)
+    ? process.env.DEVOPS_APPLICATION_DATABASE || 'gestionale'
+    : configured;
+};
 export const isManagedRestoreDatabaseName = (name) => {
   const stagePrefix = safePrefix(config.restoreDatabasePrefix);
   const recoveryPrefix = safePrefix(config.restoreRecoveryPrefix);
