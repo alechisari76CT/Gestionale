@@ -84,6 +84,21 @@ test('Docker pg_restore is selected for the same version when the host client is
   );
 });
 
+test('Docker pg_restore archive argument is a real file path, never stdin', () => {
+  const command = {
+    mode: 'docker',
+    command: 'docker',
+    prefixArgs: ['exec', '-i', 'gestionale-postgres-1'],
+    expectedMajor: 17,
+  };
+  const args = commandArguments(command, 'pg_restore', [
+    '--list',
+    '/tmp/gestionale-restore-validation.dump',
+  ]);
+  assert.equal(args.includes('-'), false);
+  assert.equal(args.at(-1), '/tmp/gestionale-restore-validation.dump');
+});
+
 test('mismatched host and Docker clients fail explicitly', async () => {
   await assert.rejects(
     resolvePostgresCommand({

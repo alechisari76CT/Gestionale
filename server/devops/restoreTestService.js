@@ -80,6 +80,81 @@ const appendDiagnostic = (chunks, chunk) => {
   chunks.push(Buffer.from(chunk).subarray(0, remaining));
 };
 
+const runDockerCommand = (args, environment) => new Promise((resolve, reject) => {
+  const child = spawn('docker', args, {
+    env: environment,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const stdout = [];
+  const stderr = [];
+  child.stdout.on('data', (chunk) => appendDiagnostic(stdout, chunk));
+  child.stderr.on('data', (chunk) => appendDiagnostic(stderr, chunk));
+  child.once('error', reject);
+  child.once('close', (code, signal) => {
+    const diagnostics = {
+      command: 'docker',
+      args,
+      exitCode: code,
+      signal: signal || null,
+      stdout: sanitizeDiagnostic(Buffer.concat(stdout)),
+      stderr: sanitizeDiagnostic(Buffer.concat(stderr)),
+    };
+    if (code === 0) resolve(diagnostics);
+    else {
+      const error = new Error(diagnostics.stderr || diagnostics.stdout || `Docker command failed with code ${code ?? signal}.`);
+      Object.assign(error, diagnostics);
+      reject(error);
+    }
+  });
+});
+
+const executeRestore = (resolved, args, environment, databaseName) => new Promise((resolve, reject) => {
+  const child = spawn(resolved.command, args, {
+    env: environment,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const stdout = [];
+  const stderr = [];
+  const timeout = setTimeout(() => child.kill('SIGTERM'), config.restoreTestTimeoutMs);
+  child.stdout.on('data', (chunk) => appendDiagnostic(stdout, chunk));
+  child.stderr.on('data', (chunk) => appendDiagnostic(stderr, chunk));
+  child.once('error', (error) => {
+    clearTimeout(timeout);
+    reject(error.code === 'ENOENT'
+      ? new RestoreTestServiceError('pg_restore non disponibile sul server.', 503, 'PG_RESTORE_UNAVAILABLE')
+      : error);
+  });
+  child.once('close', (code, signal) => {
+    clearTimeout(timeout);
+    const diagnostics = {
+      command: resolved.command,
+      args,
+      container: resolved.container || null,
+      databaseName,
+      exitCode: code,
+      signal: signal || null,
+      stdout: sanitizeDiagnostic(Buffer.concat(stdout)),
+      stderr: sanitizeDiagnostic(Buffer.concat(stderr)),
+    };
+    if (code === 0) resolve(diagnostics);
+    else {
+      const reason = diagnostics.stderr || diagnostics.stdout || `Exit code ${code ?? signal}.`;
+      const error = new RestoreTestServiceError(
+        signal === 'SIGTERM'
+          ? `Test Restore terminato per timeout. Database ${databaseName}.`
+          : `Ripristino database ${databaseName} fallito: ${reason}`,
+        422,
+        signal === 'SIGTERM' ? 'RESTORE_TEST_TIMEOUT' : 'RESTORE_TEST_RESTORE_FAILED',
+      );
+      Object.assign(error, diagnostics);
+      console.error('Ripristino archivio temporaneo fallito.', diagnostics);
+      reject(error);
+    }
+  });
+});
+
 export const restoreCommand = async (archivePath, databaseName) => {
   const { environment } = postgresDetails(databaseName);
   const { rows: [server] } = await pool.query('show server_version');
@@ -89,6 +164,10 @@ export const restoreCommand = async (archivePath, databaseName) => {
     toolPath: config.pgRestoreBin,
     databaseUrl: config.databaseUrl,
   });
+  const containerArchivePath = resolved.mode === 'docker'
+    ? `/tmp/gestionale-restore-${randomUUID()}.dump`
+    : archivePath;
+  const commandEnvironmentResolved = commandEnvironment(resolved, environment);
   const args = commandArguments(resolved, 'pg_restore', [
     '--clean',
     '--if-exists',
@@ -96,64 +175,24 @@ export const restoreCommand = async (archivePath, databaseName) => {
     '--no-privileges',
     '--exit-on-error',
     `--dbname=${databaseName}`,
-    resolved.mode === 'docker' ? '-' : archivePath,
+    containerArchivePath,
   ]);
-  return new Promise((resolve, reject) => {
-    const child = spawn(
-      resolved.command,
-      args,
-      {
-        env: commandEnvironment(resolved, environment),
-        stdio: [resolved.mode === 'docker' ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-      },
-    );
-    const stdout = [];
-    const stderr = [];
-    const timeout = setTimeout(() => child.kill('SIGTERM'), config.restoreTestTimeoutMs);
+  try {
     if (resolved.mode === 'docker') {
-      const input = createReadStream(archivePath);
-      input.once('error', reject);
-      input.pipe(child.stdin);
+      await runDockerCommand(
+        ['cp', archivePath, `${resolved.container}:${containerArchivePath}`],
+        process.env,
+      );
     }
-    child.stdout.on('data', (chunk) => appendDiagnostic(stdout, chunk));
-    child.stderr.on('data', (chunk) => {
-      appendDiagnostic(stderr, chunk);
-    });
-    child.once('error', (error) => {
-      clearTimeout(timeout);
-      reject(error.code === 'ENOENT'
-        ? new RestoreTestServiceError('pg_restore non disponibile sul server.', 503, 'PG_RESTORE_UNAVAILABLE')
-        : error);
-    });
-    child.once('close', (code, signal) => {
-      clearTimeout(timeout);
-      const diagnostics = {
-        command: resolved.command,
-        args,
-        container: resolved.container || null,
-        databaseName,
-        exitCode: code,
-        signal: signal || null,
-        stdout: sanitizeDiagnostic(Buffer.concat(stdout)),
-        stderr: sanitizeDiagnostic(Buffer.concat(stderr)),
-      };
-      if (code === 0) resolve(diagnostics);
-      else {
-        const reason = diagnostics.stderr || diagnostics.stdout || `Exit code ${code ?? signal}.`;
-        const error = new RestoreTestServiceError(
-          signal === 'SIGTERM'
-            ? `Test Restore terminato per timeout. Database ${databaseName}.`
-            : `Ripristino database ${databaseName} fallito: ${reason}`,
-          422,
-          signal === 'SIGTERM' ? 'RESTORE_TEST_TIMEOUT' : 'RESTORE_TEST_RESTORE_FAILED',
-        );
-        Object.assign(error, diagnostics);
-        console.error('Ripristino archivio temporaneo fallito.', diagnostics);
-        reject(error);
-      }
-    });
-  });
+    return await executeRestore(resolved, args, commandEnvironmentResolved, databaseName);
+  } finally {
+    if (resolved.mode === 'docker') {
+      await runDockerCommand(
+        ['exec', resolved.container, 'rm', '-f', containerArchivePath],
+        process.env,
+      ).catch(() => {});
+    }
+  }
 };
 
 const publicRestoreTest = (row) => ({
