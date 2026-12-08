@@ -69,6 +69,17 @@ export const checksumFile = async (filePath) => {
   return hash.digest('hex');
 };
 
+const DIAGNOSTIC_OUTPUT_LIMIT = 32 * 1024;
+const sanitizeDiagnostic = (value) => String(value || '')
+  .replace(/PGPASSWORD[=\s]+[^\s]+/gi, 'PGPASSWORD=***')
+  .replace(/postgres(?:ql)?:\/\/[^:\s/]+:[^@\s]+@/gi, (match) => match.replace(/:[^:@]+@$/, ':***@'))
+  .trim();
+const appendDiagnostic = (chunks, chunk) => {
+  if (Buffer.concat(chunks).length >= DIAGNOSTIC_OUTPUT_LIMIT) return;
+  const remaining = DIAGNOSTIC_OUTPUT_LIMIT - Buffer.concat(chunks).length;
+  chunks.push(Buffer.from(chunk).subarray(0, remaining));
+};
+
 export const restoreCommand = async (archivePath, databaseName) => {
   const { environment } = postgresDetails(databaseName);
   const { rows: [server] } = await pool.query('show server_version');
@@ -78,34 +89,36 @@ export const restoreCommand = async (archivePath, databaseName) => {
     toolPath: config.pgRestoreBin,
     databaseUrl: config.databaseUrl,
   });
+  const args = commandArguments(resolved, 'pg_restore', [
+    '--clean',
+    '--if-exists',
+    '--no-owner',
+    '--no-privileges',
+    '--exit-on-error',
+    `--dbname=${databaseName}`,
+    resolved.mode === 'docker' ? '-' : archivePath,
+  ]);
   return new Promise((resolve, reject) => {
     const child = spawn(
       resolved.command,
-      commandArguments(resolved, 'pg_restore', [
-        '--clean',
-        '--if-exists',
-        '--no-owner',
-        '--no-privileges',
-        '--exit-on-error',
-        `--dbname=${databaseName}`,
-        resolved.mode === 'docker' ? '-' : archivePath,
-      ]),
+      args,
       {
         env: commandEnvironment(resolved, environment),
-        stdio: [resolved.mode === 'docker' ? 'pipe' : 'ignore', 'ignore', 'pipe'],
+        stdio: [resolved.mode === 'docker' ? 'pipe' : 'ignore', 'pipe', 'pipe'],
         windowsHide: true,
       },
     );
-    let outputSize = 0;
+    const stdout = [];
+    const stderr = [];
     const timeout = setTimeout(() => child.kill('SIGTERM'), config.restoreTestTimeoutMs);
     if (resolved.mode === 'docker') {
       const input = createReadStream(archivePath);
       input.once('error', reject);
       input.pipe(child.stdin);
     }
+    child.stdout.on('data', (chunk) => appendDiagnostic(stdout, chunk));
     child.stderr.on('data', (chunk) => {
-      outputSize += chunk.length;
-      if (outputSize > 16384) child.kill('SIGTERM');
+      appendDiagnostic(stderr, chunk);
     });
     child.once('error', (error) => {
       clearTimeout(timeout);
@@ -115,13 +128,29 @@ export const restoreCommand = async (archivePath, databaseName) => {
     });
     child.once('close', (code, signal) => {
       clearTimeout(timeout);
-      if (code === 0) resolve();
+      const diagnostics = {
+        command: resolved.command,
+        args,
+        container: resolved.container || null,
+        databaseName,
+        exitCode: code,
+        signal: signal || null,
+        stdout: sanitizeDiagnostic(Buffer.concat(stdout)),
+        stderr: sanitizeDiagnostic(Buffer.concat(stderr)),
+      };
+      if (code === 0) resolve(diagnostics);
       else {
-        reject(new RestoreTestServiceError(
-          signal === 'SIGTERM' ? 'Test Restore terminato per timeout.' : 'Ripristino dell’archivio nel database temporaneo non riuscito.',
+        const reason = diagnostics.stderr || diagnostics.stdout || `Exit code ${code ?? signal}.`;
+        const error = new RestoreTestServiceError(
+          signal === 'SIGTERM'
+            ? `Test Restore terminato per timeout. Database ${databaseName}.`
+            : `Ripristino database ${databaseName} fallito: ${reason}`,
           422,
           signal === 'SIGTERM' ? 'RESTORE_TEST_TIMEOUT' : 'RESTORE_TEST_RESTORE_FAILED',
-        ));
+        );
+        Object.assign(error, diagnostics);
+        console.error('Ripristino archivio temporaneo fallito.', diagnostics);
+        reject(error);
       }
     });
   });
@@ -393,7 +422,18 @@ export async function startRestoreTest(backupId, user) {
       status: 'error',
       message,
       riskOperation: 'restore.test',
-      metadata: { restoreTestId: testId, code: error?.code || 'RESTORE_TEST_FAILED' },
+      metadata: {
+        restoreTestId: testId,
+        code: error?.code || 'RESTORE_TEST_FAILED',
+        command: error?.command || null,
+        args: error?.args || null,
+        container: error?.container || null,
+        databaseName: error?.databaseName || databaseName,
+        exitCode: error?.exitCode ?? null,
+        signal: error?.signal || null,
+        stdout: error?.stdout || '',
+        stderr: error?.stderr || '',
+      },
     }).catch(() => {});
     if (error instanceof RestoreTestServiceError) throw error;
     throw new RestoreTestServiceError(message, 500, 'RESTORE_TEST_FAILED');
