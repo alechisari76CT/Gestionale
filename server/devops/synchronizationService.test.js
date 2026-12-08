@@ -5,6 +5,7 @@ import {
   SYNCHRONIZATION_TYPES,
   ensureSynchronizationJobAfterRestore,
   isSynchronizationLocalRequest,
+  isSynchronizationJobStale,
 } from './synchronizationService.js';
 
 test('synchronization exposes exactly four approved directions', () => {
@@ -26,6 +27,32 @@ test('synchronization runs can start only from a local backend host', () => {
   assert.equal(isSynchronizationLocalRequest('[::1]:3001'), true);
   assert.equal(isSynchronizationLocalRequest('partyservice.it'), false);
   assert.equal(isSynchronizationLocalRequest('127.0.0.1.example.com'), false);
+});
+
+test('running synchronization becomes stale after its update timeout', () => {
+  const now = Date.now();
+  assert.equal(isSynchronizationJobStale(
+    { status: 'running', updated_at: new Date(now - 20 * 60 * 1000).toISOString() },
+    now,
+  ), true);
+  assert.equal(isSynchronizationJobStale(
+    { status: 'running', updated_at: new Date(now - 19 * 60 * 1000).toISOString() },
+    now,
+  ), false);
+});
+
+test('startup recovery considers any queued or running synchronization orphaned', () => {
+  const now = Date.now();
+  assert.equal(isSynchronizationJobStale(
+    { status: 'running', updated_at: new Date(now).toISOString() },
+    now,
+    { startup: true },
+  ), true);
+  assert.equal(isSynchronizationJobStale(
+    { status: 'queued', updated_at: new Date(now).toISOString() },
+    now,
+    { startup: true },
+  ), true);
 });
 
 test('missing synchronization parent is restored before post-switch events', async () => {

@@ -49,6 +49,7 @@ import {
   runVerifiedBackup,
   startSynchronization,
   SynchronizationError,
+  recoverInterruptedSynchronizationJobs,
 } from './devops/synchronizationService.js';
 import {
   deleteSynchronizationConfiguration,
@@ -3597,6 +3598,7 @@ app.get(/^(?!\/api(?:\/|$)).*/, (_request, response) => {
 await ensureAdmin();
 await restoreSatelliteTransferLinks();
 await cleanupOrphanedRestoreTests();
+await recoverInterruptedSynchronizationJobs({ startup: true });
 await recoverInterruptedDeployJobs();
 await recoverInterruptedDatabaseRestoreJobs();
 await initializeBackupScheduler();

@@ -12,6 +12,8 @@ import { runDatabaseRestoreJob } from './databaseRestoreService.js';
 import { resolveSynchronizationConfiguration } from './synchronizationConfigurationService.js';
 
 export const SYNCHRONIZATION_TIMEOUT_MS = 20 * 60 * 1000;
+export const SYNCHRONIZATION_STALE_JOB_MS = 20 * 60 * 1000;
+export const SYNCHRONIZATION_QUEUED_STALE_JOB_MS = 5 * 60 * 1000;
 export const SYNCHRONIZATION_TYPES = Object.freeze({
   'application:pc-to-server': 'sync_application_pc_to_server',
   'application:server-to-pc': 'sync_application_server_to_pc',
@@ -20,6 +22,18 @@ export const SYNCHRONIZATION_TYPES = Object.freeze({
 });
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export const isSynchronizationJobStale = (job, now = Date.now(), options = {}) => {
+  const status = String(job?.status || '');
+  if (!['running', 'rolling_back', 'queued'].includes(status)) return false;
+  const timestamp = job.updated_at || job.started_at || job.created_at;
+  if (!timestamp) return options.startup === true;
+  const ageMs = Math.max(0, now - new Date(timestamp).getTime());
+  const threshold = status === 'queued'
+    ? (options.queuedThresholdMs ?? SYNCHRONIZATION_QUEUED_STALE_JOB_MS)
+    : (options.thresholdMs ?? SYNCHRONIZATION_STALE_JOB_MS);
+  return options.startup === true || ageMs >= threshold;
+};
 
 export class SynchronizationError extends Error {
   constructor(message, statusCode = 500, code = 'SYNCHRONIZATION_ERROR') {
@@ -267,6 +281,7 @@ export async function startSynchronization(user, kind, direction, options = {}) 
   if (!remote.productionUrl || !remote.uploadSecret) {
     throw new SynchronizationError('La sincronizzazione con l’ambiente online non è ancora configurata.', 503, 'SYNC_REMOTE_UNCONFIGURED');
   }
+  await recoverInterruptedSynchronizationJobs();
   const correlationId = randomUUID();
   let job;
   try {
@@ -325,6 +340,79 @@ export async function startSynchronization(user, kind, direction, options = {}) 
     ).catch(() => {});
   });
   return getSynchronizationJob(job.id);
+}
+
+export async function recoverInterruptedSynchronizationJobs({ startup = false } = {}) {
+  const now = Date.now();
+  const { rows } = await pool.query(
+    `select id,type,environment,status,correlation_id,user_id,started_at,updated_at,created_at,current_step
+     from devops_jobs
+     where type like 'sync_%'
+       and status in ('running','rolling_back','queued')
+       and (
+         $1::boolean
+         or (
+           status='queued'
+           and updated_at <= now() - ($2::int * interval '1 millisecond')
+         )
+         or (
+           status in ('running','rolling_back')
+           and updated_at <= now() - ($3::int * interval '1 millisecond')
+         )
+       )
+     order by updated_at`,
+    [startup, SYNCHRONIZATION_QUEUED_STALE_JOB_MS, SYNCHRONIZATION_STALE_JOB_MS],
+  );
+  for (const job of rows) {
+    if (!isSynchronizationJobStale(job, now, { startup })) continue;
+    const ageMs = now - new Date(job.updated_at || job.started_at || job.created_at).getTime();
+    console.error('Synchronization stale job recovered.', {
+      jobId: job.id,
+      software: job.type,
+      environment: job.environment,
+      status: job.status,
+      active: ['running', 'rolling_back'].includes(job.status),
+      correlationId: job.correlation_id,
+      startedAt: job.started_at,
+      updatedAt: job.updated_at,
+      ageMs,
+      ageSeconds: Math.max(0, Math.floor(ageMs / 1000)),
+      lastStep: job.current_step,
+      reason: startup ? 'server_restart' : 'stale_timeout',
+    });
+    const { rowCount } = await pool.query(
+      `update devops_jobs
+       set status='failed',
+           error_code=$2,
+           error_message=$3,
+           completed_at=now(),
+           updated_at=now()
+       where id=$1 and status in ('running','rolling_back','queued')`,
+      [
+        job.id,
+        startup ? 'SYNC_SERVER_RESTARTED' : 'SYNC_JOB_STALE',
+        startup
+          ? 'Sincronizzazione interrotta dal riavvio del server.'
+          : `Sincronizzazione ferma da ${Math.max(1, Math.floor(ageMs / 1000))} secondi.`,
+      ],
+    );
+    if (!rowCount) continue;
+    await addSynchronizationEvent(
+      job.id,
+      'stale_job_recovered',
+      'error',
+      startup
+        ? 'Job sincronizzazione orfano marcato failed dopo il riavvio del server.'
+        : 'Job sincronizzazione stale marcato failed; una nuova sincronizzazione è ora consentita.',
+      100,
+    ).catch((eventError) => {
+      console.error('Impossibile registrare recovery job stale.', {
+        jobId: job.id,
+        error: eventError.message,
+      });
+    });
+  }
+  return rows.length;
 }
 
 export async function getSynchronizationJob(jobId) {
