@@ -122,7 +122,7 @@ export async function createProductionRestoreAdapter() {
     },
     async validateStage(stageName) {
       if (!isManagedRestoreDatabaseName(stageName)) throw new DatabaseRestoreAdapterError('Stage database non autorizzato.', 'RESTORE_DATABASE_NAME_INVALID');
-      const restored = await verifyRestoredDatabase(stageName);
+      const restored = await verifyRestoredDatabase(stageName, { databaseType: 'managed' });
       const details = postgresDetails(stageName);
       const stagePool = new Pool({ connectionString: details.connectionString, max: 2 });
       try {
@@ -186,7 +186,7 @@ export async function createProductionRestoreAdapter() {
       await pool.query(`create database ${quoteName(recoveryStage)}`);
       try {
         await restoreCommand(dumpPath, recoveryStage, { databaseType: 'managed' });
-        const validation = await verifyRestoredDatabase(recoveryStage);
+        const validation = await verifyRestoredDatabase(recoveryStage, { databaseType: 'managed' });
         if (validation.confidence === 'failed') throw new DatabaseRestoreAdapterError('Backup preventivo non valido per recovery.', 'RESTORE_PREVENTIVE_INVALID');
         return { recoveryStage, validation };
       } finally {

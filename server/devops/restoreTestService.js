@@ -264,8 +264,28 @@ export const calculateConfidence = (checks) => {
   return 'pass';
 };
 
-export const verifyRestoredDatabase = async (databaseName) => {
-  assertRestoreTestDatabaseName(databaseName);
+export const isManagedRestoreDatabaseNameForValidation = (databaseName) => {
+  const stagePrefix = String(config.restoreDatabasePrefix).replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase();
+  const recoveryPrefix = String(config.restoreRecoveryPrefix).replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase();
+  return /^[a-z0-9_]+$/.test(databaseName)
+    && (databaseName.startsWith(stagePrefix) || databaseName.startsWith(recoveryPrefix))
+    && databaseName !== productionDatabaseName();
+};
+
+const assertManagedRestoreDatabaseName = (databaseName) => {
+  if (!isManagedRestoreDatabaseNameForValidation(databaseName)) {
+    throw new RestoreTestServiceError(
+      `Database staging non autorizzato: ${databaseName || 'vuoto'}.`,
+      500,
+      'RESTORE_TEST_DATABASE_INVALID',
+    );
+  }
+};
+
+export const verifyRestoredDatabase = async (databaseName, { databaseType = 'test' } = {}) => {
+  if (databaseType === 'test') assertRestoreTestDatabaseName(databaseName);
+  else if (databaseType === 'managed') assertManagedRestoreDatabaseName(databaseName);
+  else throw new RestoreTestServiceError('Tipo database verifica non autorizzato.', 500, 'RESTORE_TEST_DATABASE_TYPE_INVALID');
   const testPool = new Pool({ connectionString: postgresDetails(databaseName).connectionString, max: 2 });
   try {
     const { rows: tables } = await testPool.query(

@@ -5,6 +5,7 @@ import {
   calculateConfidence,
   generateRestoreTestDatabaseName,
   isRestoreTestDatabaseName,
+  isManagedRestoreDatabaseNameForValidation,
 } from './restoreTestService.js';
 
 test('restore test database names are generated only from prefix and UUID', () => {
@@ -29,6 +30,13 @@ test('restore test accepts only the production-safe hardcoded temporary prefix',
   assert.equal(isRestoreTestDatabaseName('gestionale'), false);
   assert.equal(isRestoreTestDatabaseName('gestionale_restore_stage_12345678'), false);
   assert.equal(isRestoreTestDatabaseName('alt_restore_test_12345678'), false);
+});
+
+test('managed restore validation allows staging and recovery but not production', () => {
+  assert.equal(isManagedRestoreDatabaseNameForValidation('gestionale_restore_stage_12345678'), true);
+  assert.equal(isManagedRestoreDatabaseNameForValidation('gestionale_recovery_12345678'), true);
+  assert.equal(isManagedRestoreDatabaseNameForValidation('gestionale'), false);
+  assert.equal(isManagedRestoreDatabaseNameForValidation('gestionale_restore_test_12345678'), false);
 });
 
 test('restore confidence distinguishes pass, warning and failed checks', () => {
