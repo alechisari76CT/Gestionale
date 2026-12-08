@@ -9,7 +9,11 @@ import pg from 'pg';
 import { config } from '../config.js';
 import { pool } from '../db.js';
 import { writeDevOpsAudit } from './backupService.js';
-import { postgresToolEnvironment } from './postgresTools.js';
+import {
+  commandArguments,
+  commandEnvironment,
+  resolvePostgresCommand,
+} from './postgresTools.js';
 
 const { Pool } = pg;
 const RESTORE_TEST_LOCK_ID = '817246391028';
@@ -65,46 +69,63 @@ export const checksumFile = async (filePath) => {
   return hash.digest('hex');
 };
 
-export const restoreCommand = (archivePath, databaseName) => new Promise((resolve, reject) => {
+export const restoreCommand = async (archivePath, databaseName) => {
   const { environment } = postgresDetails(databaseName);
-  const child = spawn(config.pgRestoreBin, [
-    '--clean',
-    '--if-exists',
-    '--no-owner',
-    '--no-privileges',
-    '--exit-on-error',
-    `--dbname=${databaseName}`,
-    archivePath,
-  ], {
-    env: postgresToolEnvironment(config.pgRestoreBin, environment),
-    stdio: ['ignore', 'ignore', 'pipe'],
-    windowsHide: true,
+  const { rows: [server] } = await pool.query('show server_version');
+  const resolved = await resolvePostgresCommand({
+    tool: 'pg_restore',
+    serverVersion: server.server_version,
+    toolPath: config.pgRestoreBin,
+    databaseUrl: config.databaseUrl,
   });
-  let outputSize = 0;
-  const timeout = setTimeout(() => child.kill('SIGTERM'), config.restoreTestTimeoutMs);
-  child.stderr.on('data', (chunk) => {
-    outputSize += chunk.length;
-    if (outputSize > 16384) child.kill('SIGTERM');
-  });
-  child.once('error', (error) => {
-    clearTimeout(timeout);
-    reject(error.code === 'ENOENT'
-      ? new RestoreTestServiceError('pg_restore non disponibile sul server.', 503, 'PG_RESTORE_UNAVAILABLE')
-      : error);
-  });
-  child.once('close', (code, signal) => {
-    clearTimeout(timeout);
-    if (code === 0) resolve();
-    else {
-      const error = new RestoreTestServiceError(
-        signal === 'SIGTERM' ? 'Test Restore terminato per timeout.' : 'Ripristino dell’archivio nel database temporaneo non riuscito.',
-        422,
-        signal === 'SIGTERM' ? 'RESTORE_TEST_TIMEOUT' : 'RESTORE_TEST_RESTORE_FAILED',
-      );
-      reject(error);
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      resolved.command,
+      commandArguments(resolved, 'pg_restore', [
+        '--clean',
+        '--if-exists',
+        '--no-owner',
+        '--no-privileges',
+        '--exit-on-error',
+        `--dbname=${databaseName}`,
+        resolved.mode === 'docker' ? '-' : archivePath,
+      ]),
+      {
+        env: commandEnvironment(resolved, environment),
+        stdio: [resolved.mode === 'docker' ? 'pipe' : 'ignore', 'ignore', 'pipe'],
+        windowsHide: true,
+      },
+    );
+    let outputSize = 0;
+    const timeout = setTimeout(() => child.kill('SIGTERM'), config.restoreTestTimeoutMs);
+    if (resolved.mode === 'docker') {
+      const input = createReadStream(archivePath);
+      input.once('error', reject);
+      input.pipe(child.stdin);
     }
+    child.stderr.on('data', (chunk) => {
+      outputSize += chunk.length;
+      if (outputSize > 16384) child.kill('SIGTERM');
+    });
+    child.once('error', (error) => {
+      clearTimeout(timeout);
+      reject(error.code === 'ENOENT'
+        ? new RestoreTestServiceError('pg_restore non disponibile sul server.', 503, 'PG_RESTORE_UNAVAILABLE')
+        : error);
+    });
+    child.once('close', (code, signal) => {
+      clearTimeout(timeout);
+      if (code === 0) resolve();
+      else {
+        reject(new RestoreTestServiceError(
+          signal === 'SIGTERM' ? 'Test Restore terminato per timeout.' : 'Ripristino dell’archivio nel database temporaneo non riuscito.',
+          422,
+          signal === 'SIGTERM' ? 'RESTORE_TEST_TIMEOUT' : 'RESTORE_TEST_RESTORE_FAILED',
+        ));
+      }
+    });
   });
-});
+};
 
 const publicRestoreTest = (row) => ({
   id: row.id,

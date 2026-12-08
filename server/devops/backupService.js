@@ -8,7 +8,11 @@ import { pipeline } from 'node:stream/promises';
 import { config } from '../config.js';
 import { pool } from '../db.js';
 import { getAuditRisk } from './riskCatalog.js';
-import { postgresToolEnvironment } from './postgresTools.js';
+import {
+  commandArguments,
+  commandEnvironment,
+  resolvePostgresCommand,
+} from './postgresTools.js';
 
 let backupInProgress = false;
 
@@ -27,7 +31,7 @@ const BACKUP_LOCK_ID = '817246391026';
 const runCommand = (command, args, options = {}) => new Promise((resolve, reject) => {
   const child = spawn(command, args, {
     env: options.env || process.env,
-    stdio: ['ignore', 'ignore', 'pipe'],
+    stdio: [options.inputFile ? 'pipe' : 'ignore', options.stdoutFile ? 'pipe' : 'ignore', 'pipe'],
     windowsHide: true,
   });
   const stderr = [];
@@ -35,9 +39,32 @@ const runCommand = (command, args, options = {}) => new Promise((resolve, reject
     stderr.push(chunk);
     if (Buffer.concat(stderr).length > 16384) child.kill('SIGTERM');
   });
+  let outputComplete = Promise.resolve();
+  if (options.inputFile) {
+    const input = createReadStream(options.inputFile);
+    input.once('error', reject);
+    child.stdin.once('error', reject);
+    input.pipe(child.stdin);
+  }
+  if (options.stdoutFile) {
+    const output = createWriteStream(options.stdoutFile, { flags: 'wx', mode: 0o600 });
+    outputComplete = new Promise((resolveOutput, rejectOutput) => {
+      output.once('finish', resolveOutput);
+      output.once('error', rejectOutput);
+    });
+    child.stdout.once('error', reject);
+    child.stdout.pipe(output);
+  }
   child.once('error', reject);
-  child.once('close', (code, signal) => {
-    if (code === 0) resolve();
+  child.once('close', async (code, signal) => {
+    if (code === 0) {
+      try {
+        await outputComplete;
+        resolve();
+      } catch (error) {
+        reject(error);
+      }
+    }
     else {
       const error = new Error(`Command failed with code ${code ?? signal}.`);
       error.stderrLength = Buffer.concat(stderr).length;
@@ -66,6 +93,25 @@ const postgresEnvironment = () => {
   return environment;
 };
 
+const postgresCommand = async (tool, { outputFile } = {}) => {
+  const { rows: [server] } = await pool.query('show server_version');
+  const environment = postgresEnvironment();
+  const resolved = await resolvePostgresCommand({
+    tool,
+    serverVersion: server.server_version,
+    toolPath: tool === 'pg_dump' ? config.pgDumpBin : config.pgRestoreBin,
+    databaseUrl: config.databaseUrl,
+  });
+  return {
+    command: resolved.command,
+    mode: resolved.mode,
+    args: commandArguments(resolved, tool, outputFile
+      ? ['--format=custom', '--no-owner', '--no-privileges']
+      : resolved.mode === 'docker' ? ['--list', '-'] : ['--list']),
+    environment: commandEnvironment(resolved, environment),
+  };
+};
+
 const compressFile = async (sourcePath, destinationPath) => {
   await pipeline(createReadStream(sourcePath), createGzip({ level: 9 }), createWriteStream(destinationPath, { flags: 'wx' }));
 };
@@ -82,8 +128,12 @@ const checksumFile = async (filePath) => {
 
 const validateCustomArchive = async (filePath) => {
   try {
-    await runCommand(config.pgRestoreBin, ['--list', filePath], {
-      env: postgresToolEnvironment(config.pgRestoreBin, postgresEnvironment()),
+    const prepared = await postgresCommand('pg_restore');
+    await runCommand(prepared.command, prepared.mode === 'docker'
+      ? prepared.args
+      : [...prepared.args, filePath], {
+      env: prepared.environment,
+      inputFile: prepared.mode === 'docker' ? filePath : undefined,
     });
   } catch (error) {
     if (error.code === 'ENOENT') {
@@ -211,12 +261,11 @@ export async function createDatabaseBackup({ user = null, backupType = 'manual' 
     });
 
     try {
-      await runCommand(config.pgDumpBin, [
-        '--format=custom',
-        '--no-owner',
-        '--no-privileges',
-        `--file=${temporaryDumpPath}`,
-      ], { env: postgresToolEnvironment(config.pgDumpBin, postgresEnvironment()) });
+      const prepared = await postgresCommand('pg_dump', { outputFile: temporaryDumpPath });
+      await runCommand(prepared.command, prepared.args, {
+        env: prepared.environment,
+        stdoutFile: temporaryDumpPath,
+      });
     } catch (error) {
       if (error.code === 'ENOENT') {
         throw new BackupServiceError('pg_dump non disponibile sul server.', 503, 'PG_DUMP_UNAVAILABLE');
