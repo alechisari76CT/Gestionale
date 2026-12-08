@@ -28,16 +28,32 @@ export class BackupServiceError extends Error {
 const backupDirectory = () => path.resolve(process.cwd(), config.backupDirectory);
 const BACKUP_LOCK_ID = '817246391026';
 
-const runCommand = (command, args, options = {}) => new Promise((resolve, reject) => {
+const DIAGNOSTIC_OUTPUT_LIMIT = 32 * 1024;
+
+const appendDiagnostic = (chunks, chunk) => {
+  if (Buffer.concat(chunks).length >= DIAGNOSTIC_OUTPUT_LIMIT) return;
+  const remaining = DIAGNOSTIC_OUTPUT_LIMIT - Buffer.concat(chunks).length;
+  chunks.push(Buffer.from(chunk).subarray(0, remaining));
+};
+
+const safeDiagnostic = (value) => String(value || '')
+  .replace(/PGPASSWORD[=\s]+[^\s]+/gi, 'PGPASSWORD=***')
+  .replace(/postgres(?:ql)?:\/\/[^:\s/]+:[^@\s]+@/gi, (match) => match.replace(/:[^:@]+@$/, ':***@'))
+  .trim();
+
+export const runCommand = (command, args, options = {}) => new Promise((resolve, reject) => {
   const child = spawn(command, args, {
     env: options.env || process.env,
-    stdio: [options.inputFile ? 'pipe' : 'ignore', options.stdoutFile ? 'pipe' : 'ignore', 'pipe'],
+    stdio: [options.inputFile ? 'pipe' : 'ignore', options.stdoutFile ? 'pipe' : 'pipe', 'pipe'],
     windowsHide: true,
   });
   const stderr = [];
+  const stdout = [];
+  if (!options.stdoutFile) {
+    child.stdout.on('data', (chunk) => appendDiagnostic(stdout, chunk));
+  }
   child.stderr.on('data', (chunk) => {
-    stderr.push(chunk);
-    if (Buffer.concat(stderr).length > 16384) child.kill('SIGTERM');
+    appendDiagnostic(stderr, chunk);
   });
   let outputComplete = Promise.resolve();
   if (options.inputFile) {
@@ -60,13 +76,32 @@ const runCommand = (command, args, options = {}) => new Promise((resolve, reject
     if (code === 0) {
       try {
         await outputComplete;
-        resolve();
+        resolve({
+          command,
+          args,
+          exitCode: code,
+          signal,
+          stdout: safeDiagnostic(Buffer.concat(stdout)),
+          stderr: safeDiagnostic(Buffer.concat(stderr)),
+        });
       } catch (error) {
+        error.command = command;
+        error.args = args;
+        error.exitCode = code;
+        error.signal = signal;
+        error.stdout = safeDiagnostic(Buffer.concat(stdout));
+        error.stderr = safeDiagnostic(Buffer.concat(stderr));
         reject(error);
       }
     }
     else {
       const error = new Error(`Command failed with code ${code ?? signal}.`);
+      error.command = command;
+      error.args = args;
+      error.exitCode = code;
+      error.signal = signal;
+      error.stdout = safeDiagnostic(Buffer.concat(stdout));
+      error.stderr = safeDiagnostic(Buffer.concat(stderr));
       error.stderrLength = Buffer.concat(stderr).length;
       reject(error);
     }
@@ -139,7 +174,27 @@ const validateCustomArchive = async (filePath) => {
     if (error.code === 'ENOENT') {
       throw new BackupServiceError('pg_restore non disponibile sul server.', 503, 'PG_RESTORE_UNAVAILABLE');
     }
-    throw new BackupServiceError('L’archivio PostgreSQL non è valido.', 422, 'ARCHIVE_INVALID');
+    const reason = safeDiagnostic(error.stderr || error.stdout || error.message || 'Errore non disponibile.');
+    const diagnosticError = new BackupServiceError(
+      `Validazione archivio PostgreSQL fallita: ${reason}`,
+      422,
+      'ARCHIVE_INVALID',
+    );
+    diagnosticError.command = error.command || null;
+    diagnosticError.args = error.args || null;
+    diagnosticError.exitCode = error.exitCode ?? null;
+    diagnosticError.signal = error.signal || null;
+    diagnosticError.stdout = error.stdout || '';
+    diagnosticError.stderr = error.stderr || '';
+    console.error('Validazione archivio PostgreSQL fallita.', {
+      command: diagnosticError.command,
+      args: diagnosticError.args,
+      exitCode: diagnosticError.exitCode,
+      signal: diagnosticError.signal,
+      stdout: diagnosticError.stdout,
+      stderr: diagnosticError.stderr,
+    });
+    throw diagnosticError;
   }
 };
 
@@ -326,7 +381,15 @@ export async function createDatabaseBackup({ user = null, backupType = 'manual' 
       userId: user?.id || null,
       status: 'error',
       message: normalizedError.message,
-      metadata: { backupType, code: normalizedError.code },
+      metadata: {
+        backupType,
+        code: normalizedError.code,
+        command: normalizedError.command || null,
+        exitCode: normalizedError.exitCode ?? null,
+        signal: normalizedError.signal || null,
+        stdout: normalizedError.stdout || '',
+        stderr: normalizedError.stderr || '',
+      },
     }).catch(() => {});
     throw normalizedError;
   } finally {
@@ -416,7 +479,15 @@ export async function verifyBackup(id, user) {
       userId: user.id,
       status: 'error',
       message: normalizedError.message,
-      metadata: { code: normalizedError.code, integrityStatus },
+      metadata: {
+        code: normalizedError.code,
+        integrityStatus,
+        command: normalizedError.command || null,
+        exitCode: normalizedError.exitCode ?? null,
+        signal: normalizedError.signal || null,
+        stdout: normalizedError.stdout || '',
+        stderr: normalizedError.stderr || '',
+      },
     }).catch(() => {});
     throw normalizedError;
   } finally {
