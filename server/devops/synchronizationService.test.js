@@ -32,7 +32,18 @@ test('missing synchronization parent is restored before post-switch events', asy
   const inserted = [];
   const missingParentDb = {
     async query(sql, params) {
-      if (sql.includes('select id,status,type,environment from devops_jobs')) return { rows: [] };
+      if (sql.includes('where id=$1 or correlation_id=$2')) return { rows: [] };
+      if (sql.includes("status in ('running','rolling_back')")) {
+        return {
+          rows: [{
+            id: 'restore-active',
+            type: 'restore_database',
+            environment: job.environment,
+            status: 'running',
+            correlation_id: 'restore-correlation',
+          }],
+        };
+      }
       inserted.push({ sql, params });
       return { rows: [], rowCount: 1 };
     },
@@ -55,7 +66,13 @@ test('missing synchronization parent is restored before post-switch events', asy
     created_at: new Date(),
   };
   const result = await ensureSynchronizationJobAfterRestore(job, missingParentDb);
-  assert.deepEqual(result, { restored: true, jobId: job.id, status: 'queued' });
+  assert.equal(result.restored, true);
+  assert.equal(result.jobId, job.id);
+  assert.equal(result.status, 'queued');
+  assert.equal(result.candidate.software, job.type);
+  assert.equal(result.candidate.environment, job.environment);
+  assert.equal(result.candidate.active, false);
+  assert.equal(result.activeJobs[0].type, 'restore_database');
   assert.equal(inserted.length, 1);
   assert.match(inserted[0].sql, /insert into devops_jobs/i);
   assert.match(inserted[0].sql, /on conflict \(id\) do nothing/i);
@@ -68,7 +85,7 @@ test('existing synchronization parent is not duplicated after restore', async ()
   let insertAttempted = false;
   const existingParentDb = {
     async query(sql) {
-      if (sql.includes('select id,status,type,environment from devops_jobs')) {
+      if (sql.includes('where id=$1 or correlation_id=$2')) {
         return {
           rows: [{
             id: 'parent-id',
@@ -78,18 +95,54 @@ test('existing synchronization parent is not duplicated after restore', async ()
           }],
         };
       }
+      if (sql.includes("status in ('running','rolling_back')")) return { rows: [] };
       insertAttempted = true;
       return { rows: [] };
     },
   };
   const result = await ensureSynchronizationJobAfterRestore({ id: 'parent-id' }, existingParentDb);
-  assert.deepEqual(result, {
-    restored: false,
-    jobId: 'parent-id',
-    status: 'running',
+  assert.equal(result.restored, false);
+  assert.equal(result.jobId, 'parent-id');
+  assert.equal(result.status, 'running');
+  assert.equal(result.type, 'sync_archives_server_to_pc');
+  assert.equal(result.environment, 'development');
+  assert.equal(insertAttempted, false);
+});
+
+test('parent reconstruction handles concurrent insert without unique violation', async () => {
+  let phase = 0;
+  const db = {
+    async query(sql) {
+      if (sql.includes("status in ('running','rolling_back')")) return { rows: [] };
+      if (sql.includes('where id=$1 or correlation_id=$2')) {
+        phase += 1;
+        return phase === 1
+          ? { rows: [] }
+          : {
+              rows: [{
+                id: 'same-job',
+                status: 'queued',
+                type: 'sync_archives_server_to_pc',
+                environment: 'development',
+                correlation_id: 'same-correlation',
+              }],
+            };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+  };
+  const result = await ensureSynchronizationJobAfterRestore({
+    id: 'same-job',
+    correlation_id: 'same-correlation',
     type: 'sync_archives_server_to_pc',
     environment: 'development',
-  });
-  assert.equal(insertAttempted, false);
+    status: 'running',
+    risk_level: 'critical',
+    progress_percent: 65,
+  }, db);
+  assert.equal(result.restored, false);
+  assert.equal(result.jobId, 'same-job');
+  assert.equal(result.status, 'queued');
+  assert.equal(result.existingJob.id, 'same-job');
 });
 

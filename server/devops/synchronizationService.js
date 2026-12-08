@@ -353,17 +353,51 @@ export async function getSynchronizationStatus(requestHost = '') {
 }
 
 export async function ensureSynchronizationJobAfterRestore(originalJob, db = pool) {
-  const { rows: [existing] } = await db.query(
-    'select id,status,type,environment from devops_jobs where id=$1',
-    [originalJob.id],
+  const { rows: existingRows } = await db.query(
+    `select id,status,type,environment,correlation_id
+     from devops_jobs
+     where id=$1 or correlation_id=$2
+     order by case when id=$1 then 0 else 1 end
+     limit 1`,
+    [originalJob.id, originalJob.correlation_id],
   );
+  const existing = existingRows[0];
+  const { rows: activeJobs } = await db.query(
+    `select id,type,environment,status,correlation_id
+     from devops_jobs
+     where environment=$1 and status in ('running','rolling_back')
+     order by created_at`,
+    [originalJob.environment],
+  );
+  const candidate = {
+    jobId: originalJob.id,
+    software: originalJob.type,
+    environment: originalJob.environment,
+    status: 'queued',
+    active: false,
+    correlationId: originalJob.correlation_id,
+  };
+  console.error('Synchronization parent reconstruction.', {
+    candidate,
+    existingJob: existing || null,
+    activeSoftwareJobs: activeJobs.map((job) => ({
+      jobId: job.id,
+      software: job.type,
+      environment: job.environment,
+      status: job.status,
+      active: ['running', 'rolling_back'].includes(job.status),
+      correlationId: job.correlation_id,
+    })),
+  });
   if (existing) {
     return {
       restored: false,
-      jobId: originalJob.id,
+      jobId: existing.id,
       status: existing.status,
       type: existing.type,
       environment: existing.environment,
+      candidate,
+      activeJobs,
     };
   }
   const { rowCount } = await db.query(
@@ -394,6 +428,28 @@ export async function ensureSynchronizationJobAfterRestore(originalJob, db = poo
       originalJob.created_at || new Date(),
     ],
   );
-  return { restored: rowCount === 1, jobId: originalJob.id, status: 'queued' };
+  if (rowCount !== 1) {
+    const { rows: [raceWinner] } = await db.query(
+      `select id,status,type,environment,correlation_id
+       from devops_jobs
+       where id=$1 or correlation_id=$2
+       limit 1`,
+      [originalJob.id, originalJob.correlation_id],
+    );
+    console.error('Synchronization parent reconstruction race resolved.', {
+      candidate,
+      existingJob: raceWinner || null,
+      activeSoftwareJobs: activeJobs,
+    });
+    return {
+      restored: false,
+      jobId: raceWinner?.id || originalJob.id,
+      status: raceWinner?.status || 'queued',
+      candidate,
+      existingJob: raceWinner || null,
+      activeJobs,
+    };
+  }
+  return { restored: true, jobId: originalJob.id, status: 'queued', candidate, activeJobs };
 }
 
