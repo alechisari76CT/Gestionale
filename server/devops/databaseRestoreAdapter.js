@@ -60,6 +60,30 @@ const waitForApplicationPool = async () => {
   throw new DatabaseRestoreAdapterError('Pool applicativo non ricollegato dopo lo switch.', 'RESTORE_POOL_RECONNECT_FAILED');
 };
 
+const databaseInventory = async (client) => {
+  const { rows } = await client.query('select datname from pg_database');
+  return new Set(rows.map((row) => row.datname));
+};
+
+const restoreProductionNameInvariant = async (client, {
+  productionName,
+  fallbackName,
+}) => {
+  const databases = await databaseInventory(client);
+  if (databases.has(productionName)) return { recovered: false };
+  if (!fallbackName || !databases.has(fallbackName)) {
+    throw new DatabaseRestoreAdapterError(
+      `Database ${productionName} assente e fallback ${fallbackName || 'non disponibile'}.`,
+      'RESTORE_PRODUCTION_NAME_MISSING',
+    );
+  }
+  await client.query(
+    `alter database ${quoteName(fallbackName)}
+     rename to ${quoteName(productionName)}`,
+  );
+  return { recovered: true, fallbackName };
+};
+
 export async function getApplicationDataCounts(client = pool) {
   const { rows: [row] } = await client.query(
     `select
@@ -130,8 +154,14 @@ export async function createProductionRestoreAdapter() {
         await waitForApplicationPool();
         return { currentName, recoveryName, stageName, switchedAt: new Date().toISOString() };
       } catch (error) {
-        if (renamedCurrent && !activatedStage) {
-          await client.query(`alter database ${quoteName(recoveryName)} rename to ${quoteName(currentName)}`).catch(() => {});
+        try {
+          await restoreProductionNameInvariant(client, {
+            productionName: currentName,
+            fallbackName: renamedCurrent ? recoveryName : null,
+          });
+        } catch (invariantError) {
+          error.code = invariantError.code || error.code;
+          error.message = `${error.message} ${invariantError.message}`.trim();
         }
         if (activatedStage) {
           error.switchCompleted = true;
@@ -178,7 +208,15 @@ export async function createProductionRestoreAdapter() {
         await waitForApplicationPool();
         return { currentName, failedName, recoveredFrom: recoveryStage };
       } catch (error) {
-        if (currentRenamed) await client.query(`alter database ${quoteName(failedName)} rename to ${quoteName(currentName)}`).catch(() => {});
+        try {
+          await restoreProductionNameInvariant(client, {
+            productionName: currentName,
+            fallbackName: currentRenamed ? failedName : recoveryStage,
+          });
+        } catch (invariantError) {
+          error.code = invariantError.code || error.code;
+          error.message = `${error.message} ${invariantError.message}`.trim();
+        }
         throw error;
       } finally {
         client.release();

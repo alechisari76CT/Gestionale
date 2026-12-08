@@ -10,7 +10,7 @@ import { createReadStream } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
 import { config } from './config.js';
-import { initializeDatabase, pool } from './db.js';
+import { initializeDatabase, pool, recoverMissingApplicationDatabase } from './db.js';
 import { addWorkingDays, configurationFeasibility, processMachineAvailability, resolveCatalogCommercials, validateCatalogOffer } from './catalogOrderRules.js';
 import { getBuildInformation, getNormalizedInventory, getNormalizedResources, getNormalizedServices } from './devops/statusAdapter.js';
 import { BackupServiceError, createManualBackup, listBackups, verifyBackup } from './devops/backupService.js';
@@ -59,6 +59,7 @@ import {
   SynchronizationConfigurationError,
 } from './devops/synchronizationConfigurationService.js';
 
+await recoverMissingApplicationDatabase();
 await initializeDatabase();
 const app = express();
 const changes = new EventEmitter();

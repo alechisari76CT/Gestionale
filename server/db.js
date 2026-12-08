@@ -4,6 +4,86 @@ import { config } from './config.js';
 const { Pool } = pg;
 export const pool = new Pool({ connectionString: config.databaseUrl });
 
+const safeDatabaseIdentifier = (name) => {
+  if (!/^[a-z0-9_]+$/i.test(name)) throw new Error(`Nome database non autorizzato: ${name}`);
+  return `"${name}"`;
+};
+
+export const selectRecoveryDatabaseCandidate = (validCandidates) => {
+  const unique = [...new Set(validCandidates || [])];
+  if (unique.length !== 1) {
+    throw new Error(
+      `Database principale assente; trovate ${unique.length} recovery valide, recupero automatico impossibile.`,
+    );
+  }
+  return unique[0];
+};
+
+export async function recoverMissingApplicationDatabase() {
+  const url = new URL(config.databaseUrl);
+  const productionName = decodeURIComponent(url.pathname.replace(/^\//, ''));
+  if (!productionName) throw new Error('DATABASE_URL non contiene il database applicativo.');
+  const controlUrl = new URL(url);
+  controlUrl.pathname = `/${productionName === 'postgres' ? 'template1' : 'postgres'}`;
+  const control = new Pool({ connectionString: controlUrl.toString(), max: 2 });
+  try {
+    const { rows: production } = await control.query(
+      'select 1 from pg_database where datname=$1',
+      [productionName],
+    );
+    if (production.length) return { recovered: false, productionName };
+
+    const recoveryPrefix = String(config.restoreRecoveryPrefix).replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase();
+    const { rows: candidates } = await control.query(
+      `select datname
+       from pg_database
+       where datname like ($1 || '%')
+       order by oid`,
+      [recoveryPrefix],
+    );
+    const valid = [];
+    for (const candidate of candidates) {
+      const candidateUrl = new URL(url);
+      candidateUrl.pathname = `/${candidate.datname}`;
+      const candidatePool = new Pool({ connectionString: candidateUrl.toString(), max: 1 });
+      try {
+        const { rows: [schema] } = await candidatePool.query(
+          `select
+             to_regclass('public.users') is not null
+             and to_regclass('public.workspace_data') is not null
+             and to_regclass('public.devops_backups') is not null as valid`,
+        );
+        if (schema?.valid) valid.push(candidate.datname);
+      } catch {
+        // Candidate is not an application recovery database.
+      } finally {
+        await candidatePool.end().catch(() => {});
+      }
+    }
+    const candidate = selectRecoveryDatabaseCandidate(valid);
+    const client = await control.connect();
+    try {
+      await client.query('select pg_advisory_lock(817246391030::bigint)');
+      const { rows: [stillMissing] } = await client.query(
+        'select not exists(select 1 from pg_database where datname=$1) as missing',
+        [productionName],
+      );
+      if (stillMissing?.missing) {
+        await client.query(
+          `alter database ${safeDatabaseIdentifier(candidate)}
+           rename to ${safeDatabaseIdentifier(productionName)}`,
+        );
+      }
+    } finally {
+      await client.query('select pg_advisory_unlock(817246391030::bigint)').catch(() => {});
+      client.release();
+    }
+    return { recovered: true, productionName, source: candidate };
+  } finally {
+    await control.end();
+  }
+}
+
 export async function initializeDatabase() {
   await pool.query('create extension if not exists pgcrypto');
   await pool.query(`
