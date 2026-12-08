@@ -15,16 +15,22 @@ import { receiveAndDeployPackage, requestPackageUploadTicket } from './packageUp
 import { createProductionAdapter } from './deployAdapter.js';
 import { runDatabaseRestoreJob } from './databaseRestoreService.js';
 import { writeDevOpsAudit } from './backupService.js';
+import { resolveSynchronizationConfiguration } from './synchronizationConfigurationService.js';
 
 const jobId = String(process.argv[2] || '');
 const timeoutMs = 20 * 60 * 1000;
 
-const remoteRequest = (remotePath, { method = 'POST', body = null, headers = {}, binary = true } = {}) => new Promise((resolve, reject) => {
-  if (!config.productionDevOpsUrl || !config.publishUploadSecret) {
+const remoteRequest = async (remotePath, options = {}) => {
+  const remote = await resolveSynchronizationConfiguration();
+  return sendRemoteRequest(remote, remotePath, options);
+};
+
+const sendRemoteRequest = (remote, remotePath, { method = 'POST', body = null, headers = {}, binary = true } = {}) => new Promise((resolve, reject) => {
+  if (!remote.productionUrl || !remote.uploadSecret) {
     reject(new Error('Sincronizzazione online non configurata.'));
     return;
   }
-  const target = new URL(`${config.productionDevOpsUrl.replace(/\/$/, '')}${remotePath}`);
+  const target = new URL(`${remote.productionUrl.replace(/\/$/, '')}${remotePath}`);
   const transport = target.protocol === 'https:' ? https : http;
   const payload = body == null ? null : Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
   const request = transport.request({
@@ -33,7 +39,7 @@ const remoteRequest = (remotePath, { method = 'POST', body = null, headers = {},
     path: `${target.pathname}${target.search}`,
     method,
     headers: {
-      'X-DevOps-Upload-Secret': config.publishUploadSecret,
+      'X-DevOps-Upload-Secret': remote.uploadSecret,
       ...(payload && !Buffer.isBuffer(body) ? { 'Content-Type': 'application/json' } : {}),
       ...(payload ? { 'Content-Length': String(payload.length) } : {}),
       ...headers,
@@ -187,7 +193,10 @@ const run = async () => {
 
     if (operation === 'application_pc_to_server') {
       await addSynchronizationEvent(jobId, 'application_prepare', 'info', 'Preparazione versione presente sul PC.', 25);
-      const preview = await previewLocalPublish(user);
+      const preview = await previewLocalPublish(user, {
+        onProgress: (step, message, progress) =>
+          addSynchronizationEvent(jobId, `application_${step}`, 'info', message, progress),
+      });
       await addSynchronizationEvent(jobId, 'application_upload', 'info', 'Pubblicazione della versione preparata.', 55);
       const deployed = await publishLocalSoftware(user, preview.previewId, 'PUBBLICA SOFTWARE');
       result = { preventiveBackupId: preventive.backup.id, version: deployed.version, localVersion: preview.localVersion };

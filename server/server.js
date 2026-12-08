@@ -50,6 +50,14 @@ import {
   startSynchronization,
   SynchronizationError,
 } from './devops/synchronizationService.js';
+import {
+  deleteSynchronizationConfiguration,
+  publicSynchronizationConfiguration,
+  resolveSynchronizationConfiguration,
+  saveSynchronizationConfiguration,
+  testSynchronizationConnection,
+  SynchronizationConfigurationError,
+} from './devops/synchronizationConfigurationService.js';
 
 await initializeDatabase();
 const app = express();
@@ -288,8 +296,14 @@ const devOpsReadOnly = (request, response, next) => {
   }
   next();
 };
-const uploadPublisherOnly = (request, response, next) => {
-  const expected = Buffer.from(String(config.publishUploadSecret || ''));
+const uploadPublisherOnly = async (request, response, next) => {
+  let uploadSecret = '';
+  try {
+    uploadSecret = (await resolveSynchronizationConfiguration()).uploadSecret;
+  } catch {
+    return response.status(503).json({ message: 'Configurazione pubblicazione non disponibile.' });
+  }
+  const expected = Buffer.from(uploadSecret);
   const received = Buffer.from(String(request.headers['x-devops-upload-secret'] || ''));
   const valid = expected.length > 0 && expected.length === received.length && timingSafeEqual(expected, received);
   if (!valid) return response.status(403).json({ message: 'Credenziali pubblicazione non valide.' });
@@ -333,10 +347,52 @@ app.get('/api/devops/maintenance', authenticate, async (_request, response) => {
 });
 app.get('/api/sync/status', authenticate, devOpsReadOnly, async (_request, response) => {
   try {
-    response.json(await getSynchronizationStatus());
+    response.json(await getSynchronizationStatus(_request.headers.host));
   } catch (error) {
     console.error('Stato sincronizzazione non disponibile.', error.message);
     response.status(503).json({ message: 'Stato sincronizzazione non disponibile.' });
+  }
+});
+app.get('/api/sync/configuration', authenticate, devOpsReadOnly, async (_request, response) => {
+  try {
+    response.json(await publicSynchronizationConfiguration({ reveal: true }));
+  } catch (error) {
+    if (error instanceof SynchronizationConfigurationError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    return response.status(500).json({ message: 'Configurazione sincronizzazione non disponibile.' });
+  }
+});
+app.put('/api/sync/configuration', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    await saveSynchronizationConfiguration(request.body);
+    response.json({
+      configuration: await publicSynchronizationConfiguration({ reveal: true }),
+      message: 'Configurazione sincronizzazione salvata in formato cifrato.',
+    });
+  } catch (error) {
+    if (error instanceof SynchronizationConfigurationError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    return response.status(500).json({ message: 'Salvataggio configurazione non riuscito.' });
+  }
+});
+app.delete('/api/sync/configuration', authenticate, devOpsReadOnly, async (_request, response) => {
+  try {
+    await deleteSynchronizationConfiguration();
+    response.json({ configuration: await publicSynchronizationConfiguration({ reveal: true }) });
+  } catch (error) {
+    return response.status(500).json({ message: 'Cancellazione configurazione non riuscita.' });
+  }
+});
+app.post('/api/sync/configuration/test', authenticate, devOpsReadOnly, async (_request, response) => {
+  try {
+    response.json(await testSynchronizationConnection());
+  } catch (error) {
+    if (error instanceof SynchronizationConfigurationError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    return response.status(502).json({ message: 'Test connessione non riuscito.' });
   }
 });
 app.post('/api/sync/backup', authenticate, devOpsReadOnly, async (request, response) => {
@@ -358,7 +414,9 @@ app.post('/api/sync/backup', authenticate, devOpsReadOnly, async (request, respo
 app.post('/api/sync/start', authenticate, devOpsReadOnly, async (request, response) => {
   try {
     response.status(202).json({
-      job: await startSynchronization(request.user, request.body.kind, request.body.direction),
+      job: await startSynchronization(request.user, request.body.kind, request.body.direction, {
+        requestHost: request.headers.host,
+      }),
     });
   } catch (error) {
     if (error instanceof SynchronizationError) {

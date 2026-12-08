@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ArrowDown, ArrowUp, Archive, CheckCircle2, CloudDownload, DatabaseBackup, RefreshCw, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Archive, Check, CheckCircle2, Clipboard, DatabaseBackup, KeyRound, RefreshCw, Settings2, X } from 'lucide-react';
 import { api } from '../../api';
 import { useAuth } from '../../auth';
 
@@ -96,6 +96,62 @@ function ProgressPanel({ job, events }) {
   </section>;
 }
 
+function ConfigurationModal({ configuration, test, saving, onChange, onClose, onSave, onTest, onRegenerate }) {
+  return <div className="modal-backdrop">
+    <section className="client-modal synchronization-configuration-modal">
+      <div className="modal-heading">
+        <div><p className="eyebrow">CONFIGURAZIONE</p><h2>Configurazione Sincronizzazione</h2></div>
+        <button type="button" className="icon-button" onClick={onClose} disabled={saving} aria-label="Chiudi"><X size={18} /></button>
+      </div>
+      <label className="synchronization-configuration-field">
+        <span>URL Produzione</span>
+        <input value={configuration.productionUrl || ''} onChange={(event) => onChange({ ...configuration, productionUrl: event.target.value })} placeholder="http://partyservice.it" />
+      </label>
+      <label className="synchronization-configuration-field">
+        <span>Secret Pubblicazione</span>
+        <div className="synchronization-secret-field">
+          <input value={configuration.secret || ''} onChange={(event) => onChange({ ...configuration, secret: event.target.value })} autoComplete="off" spellCheck="false" />
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => navigator.clipboard?.writeText(configuration.secret || '')}
+            title="Copia"
+          ><Clipboard size={15} /></button>
+        </div>
+      </label>
+      <div className="synchronization-configuration-qr">
+        {configuration.qrDataUrl && <img src={configuration.qrDataUrl} alt="Codice QR del secret di sincronizzazione" />}
+        <div>
+          <strong>Configurazione iniziale</strong>
+          <p>Usa questo stesso segreto nella sezione Sincronizzazione sul PC e sul server. Il valore viene conservato cifrato ed esce dal dispositivo solo verso l’URL configurato.</p>
+          <button type="button" className="secondary-button" onClick={onRegenerate} disabled={saving}>
+            <RefreshCw size={14} /> Genera nuovo segreto
+          </button>
+        </div>
+      </div>
+      <div className="modal-actions">
+        <button type="button" className="secondary-button" onClick={onTest} disabled={saving}>
+          <Check size={15} /> Test Connessione
+        </button>
+        <button type="button" className="primary-button" onClick={onSave} disabled={saving || !configuration.productionUrl || !configuration.secret}>
+          {saving ? 'Salvataggio...' : 'Salva'}
+        </button>
+      </div>
+      {test && <div className={`synchronization-connection-result ${test.synchronizationAvailable ? 'success' : 'warning'}`}>
+        <dl>
+          <div><dt>Raggiungibile</dt><dd>{test.reachable ? 'Sì' : 'No'}</dd></div>
+          <div><dt>Autenticato</dt><dd>{test.authenticated ? 'Sì' : 'No'}</dd></div>
+          <div><dt>Configurato</dt><dd>{test.configured ? 'Sì' : 'No'}</dd></div>
+          <div><dt>Health</dt><dd>{test.health?.status}</dd></div>
+          <div><dt>Upload ticket</dt><dd>{test.uploadTicket?.reachable ? `Sì · ${test.uploadTicket.status}` : 'No'}</dd></div>
+          <div><dt>Upload package</dt><dd>{test.uploadPackage?.reachable ? `Sì · ${test.uploadPackage.status}` : 'No'}</dd></div>
+          <div><dt>Sincronizzazione</dt><dd>{test.synchronizationAvailable ? 'Disponibile' : 'Non disponibile'}</dd></div>
+        </dl>
+      </div>}
+    </section>
+  </div>;
+}
+
 export default function Synchronization() {
   const { profile } = useAuth();
   const [status, setStatus] = useState({ backups: [], jobs: [], localSideAvailable: false, remoteConfigured: false });
@@ -105,11 +161,20 @@ export default function Synchronization() {
   const [events, setEvents] = useState([]);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const [configurationDialog, setConfigurationDialog] = useState(false);
+  const [configuration, setConfiguration] = useState({ productionUrl: '', secret: '', qrDataUrl: '' });
+  const [configurationBusy, setConfigurationBusy] = useState(false);
+  const [configurationTest, setConfigurationTest] = useState(null);
+  const [releases, setReleases] = useState([]);
 
   const load = async () => {
     try {
+      const saved = await api('/api/sync/configuration');
+      setConfiguration(saved);
       const data = await api('/api/sync/status');
       setStatus(data);
+      const releaseData = await api('/api/devops/releases').catch(() => ({ releases: [] }));
+      setReleases(releaseData.releases || []);
       const latest = data.jobs?.[0] || null;
       if (latest && (!currentJob || latest.id === currentJob.id)) {
         setCurrentJob(latest);
@@ -121,9 +186,102 @@ export default function Synchronization() {
     }
   };
 
+  const saveConfiguration = async () => {
+    setConfigurationBusy(true);
+    setError('');
+    try {
+      const data = await api('/api/sync/configuration', {
+        method: 'PUT',
+        body: JSON.stringify({
+          productionUrl: configuration.productionUrl,
+          uploadSecret: configuration.secret,
+        }),
+      });
+      setConfiguration(data.configuration);
+      setMessage(data.message);
+      await load();
+      const connection = await api('/api/sync/configuration/test', { method: 'POST' });
+      setConfigurationTest(connection);
+      if (!connection.synchronizationAvailable) setConfigurationDialog(true);
+    } catch (saveError) {
+      setError(saveError.message);
+    } finally {
+      setConfigurationBusy(false);
+    }
+  };
+
+  const testConfiguration = async () => {
+    setConfigurationBusy(true);
+    setConfigurationTest(null);
+    setError('');
+    try {
+      const data = await api('/api/sync/configuration/test', { method: 'POST' });
+      setConfigurationTest(data);
+      await load();
+    } catch (testError) {
+      setError(testError.message);
+    } finally {
+      setConfigurationBusy(false);
+    }
+  };
+
+  const regenerateSecret = () => {
+    const bytes = window.crypto.getRandomValues(new Uint8Array(32));
+    const secret = [...bytes].map((value) => value.toString(16).padStart(2, '0')).join('');
+    setConfiguration((current) => ({ ...current, secret, qrDataUrl: '' }));
+    setConfigurationTest(null);
+  };
+
+  const restoreWorkingRelease = async () => {
+    const fallback = releases.find((release) => !release.isCurrent);
+    if (!fallback) {
+      setError('Non è disponibile una versione precedente da ripristinare.');
+      return;
+    }
+    const password = window.prompt('Password amministratore per confermare il ripristino della versione funzionante:');
+    if (!password) return;
+    setConfigurationBusy(true);
+    setError('');
+    try {
+      const preview = await api('/api/devops/rollbacks/preview', {
+        method: 'POST',
+        body: JSON.stringify({ releaseId: fallback.id }),
+      });
+      const challenge = await api('/api/devops/rollbacks/challenge', {
+        method: 'POST',
+        body: JSON.stringify({ releaseId: fallback.id, password }),
+      });
+      if (!window.confirm(`Ripristinare la versione precedente ${fallback.version || fallback.shortCommit}?`)) return;
+      const result = await api(`/api/devops/rollbacks/${preview.job.id}`, {
+        method: 'POST',
+        body: JSON.stringify({
+          challenge: challenge.challenge.challenge,
+          confirmation: 'RIPRISTINA VERSIONE',
+          understandSoftware: true,
+          understandDatabase: true,
+        }),
+      });
+      setMessage(`Ripristino avviato: ${result.job.id.slice(0, 8)}. La verifica finale verrà registrata nello storico.`);
+      await load();
+    } catch (restoreError) {
+      setError(restoreError.message);
+    } finally {
+      setConfigurationBusy(false);
+    }
+  };
+
   useEffect(() => {
     if (!['admin', 'super_admin'].includes(profile?.role)) return undefined;
     load();
+    api('/api/sync/configuration/test', { method: 'POST' })
+      .then((result) => {
+        setConfigurationTest(result);
+        if (!result.synchronizationAvailable) setConfigurationDialog(true);
+      })
+      .catch((testError) => {
+        setConfigurationDialog(true);
+        setError(testError.message);
+      });
     const timer = window.setInterval(load, 10000);
     return () => window.clearInterval(timer);
   }, [profile?.role]);
@@ -233,12 +391,46 @@ export default function Synchronization() {
       </article>
     </div>
     <ProgressPanel job={currentJob} events={events} />
+    <section className="synchronization-configuration-summary">
+      <div><KeyRound size={18} /><strong>Connessione Server</strong></div>
+      <span>{status.remoteConfigured ? 'Configurata' : 'Da configurare'}</span>
+      <button type="button" className="secondary-button" onClick={() => setConfigurationDialog(true)}>
+        <Settings2 size={14} /> Configura
+      </button>
+      {status.jobs?.[0] && <small>
+        Ultima sincronizzazione: {formatDate(status.jobs[0].createdAt)} · {status.jobs[0].status}
+      </small>}
+      {status.jobs?.find((job) => job.status === 'failed' || job.status === 'rolled_back') && <small>
+        Ultimo errore: {status.jobs.find((job) => job.status === 'failed')?.errorMessage || 'Rollback automatico completato.'}
+      </small>}
+      <button
+        type="button"
+        className="secondary-button"
+        onClick={restoreWorkingRelease}
+        disabled={configurationBusy || profile?.role !== 'super_admin' || !releases.some((release) => !release.isCurrent)}
+        title={profile?.role === 'super_admin' ? 'Ripristina la precedente versione stabile' : 'Operazione consentita solo al super amministratore'}
+      >
+        Ripristina Versione Funzionante
+      </button>
+    </section>
     {dialog && <OperationModal
       kind={dialog}
       busy={busy || activeJob(currentJob)}
-      availability={status.localSideAvailable && status.remoteConfigured}
+      availability={status.localSideAvailable
+        && status.remoteConfigured
+        && configurationTest?.synchronizationAvailable === true}
       onClose={() => setDialog(null)}
       onStart={startSync}
+    />}
+    {configurationDialog && <ConfigurationModal
+      configuration={configuration}
+      test={configurationTest}
+      saving={configurationBusy}
+      onChange={setConfiguration}
+      onClose={() => setConfigurationDialog(false)}
+      onSave={saveConfiguration}
+      onTest={testConfiguration}
+      onRegenerate={regenerateSecret}
     />}
   </div>;
 }

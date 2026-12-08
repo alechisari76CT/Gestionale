@@ -16,6 +16,11 @@ import {
   consumeOneTimeChallenge,
   createOneTimeChallenge,
 } from './operationConfirmationService.js';
+import {
+  protectEnvironment,
+  restoreProtectedEnvironment,
+  verifyProtectedEnvironment,
+} from './environmentProtectionService.js';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const RESTORE_STEPS = [
@@ -337,7 +342,16 @@ export async function runDatabaseRestoreJob(jobId, user, dependencies = {}) {
   let switched = false;
   let maintenanceActivated = false;
   let validation;
+  let environmentProtection;
   try {
+    environmentProtection = await protectEnvironment(process.cwd(), jobId);
+    await addEvent(
+      jobId,
+      'configuration_guard',
+      'success',
+      'Configurazione destinazione protetta prima del ripristino archivi.',
+      4,
+    );
     await addEvent(jobId, 'restore.started', 'info', 'Restore archivi avviato. Il database corrente non viene ancora modificato.', 5);
     const activeMaintenance = await getActiveMaintenance();
     if (!activeMaintenance.active) {
@@ -394,6 +408,7 @@ export async function runDatabaseRestoreJob(jobId, user, dependencies = {}) {
       throw healthError;
     }
     await addEvent(jobId, 'restore.health', 'success', 'Health check post-switch superato.', 90);
+    await verifyProtectedEnvironment(environmentProtection);
     const counts = await getApplicationDataCounts();
     await setJobStatus(jobId, 'succeeded', {
       result: {
@@ -411,6 +426,26 @@ export async function runDatabaseRestoreJob(jobId, user, dependencies = {}) {
     await addEvent(jobId, 'restore.succeeded', 'success', 'Restore archivi completato.', 100);
     await finalizeRestoreAudit({ job: controlState.job, user, backup, preventiveBackup, status: 'succeeded', result: { health }, validation });
   } catch (error) {
+    if (environmentProtection) {
+      try {
+        await restoreProtectedEnvironment(environmentProtection);
+        await addEvent(
+          jobId,
+          'configuration_guard',
+          'success',
+          'Configurazione destinazione precedente ripristinata.',
+          96,
+        ).catch(() => {});
+      } catch (configurationError) {
+        await addEvent(
+          jobId,
+          'configuration_guard',
+          'error',
+          `Ripristino configurazione non completato: ${configurationError.message}`,
+          96,
+        ).catch(() => {});
+      }
+    }
     let finalStatus = 'failed';
     let recovery;
     if (switched || error.switchCompleted) {

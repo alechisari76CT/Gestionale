@@ -7,6 +7,8 @@ export const PROTECTED_ENVIRONMENT_KEYS = Object.freeze([
   'VITE_API_URL',
   'CORS_ORIGIN',
   'JWT_SECRET',
+  'DEVOPS_UPLOAD_SECRET',
+  'PRODUCTION_DEVOPS_URL',
   'ADMIN_USERNAME',
   'ADMIN_PASSWORD',
 ]);
@@ -28,7 +30,10 @@ export const environmentFingerprint = (text) => {
   return {
     fileChecksumSha256: checksum(text),
     protectedValues: Object.fromEntries(
-      PROTECTED_ENVIRONMENT_KEYS.map((key) => [key, checksum(values[key] || '')]),
+      PROTECTED_ENVIRONMENT_KEYS.map((key) => [
+        key,
+        Object.hasOwn(values, key) ? checksum(values[key]) : null,
+      ]),
     ),
   };
 };
@@ -51,13 +56,6 @@ export async function protectEnvironment(workspaceRoot, operationId = randomUUID
     );
   }
   const text = await readFile(environmentPath, 'utf8');
-  const missing = PROTECTED_ENVIRONMENT_KEYS.filter((key) => !(key in parseEnvironment(text)));
-  if (missing.length) {
-    throw new EnvironmentProtectionError(
-      `Configurazione server incompleta: ${missing.join(', ')}. Aggiornamento annullato.`,
-      'PRODUCTION_ENVIRONMENT_INCOMPLETE',
-    );
-  }
   const backupDirectory = path.join(workspaceRoot, '.local', 'environment-backups');
   await mkdir(backupDirectory, { recursive: true, mode: 0o700 });
   const safeOperationId = String(operationId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
@@ -83,17 +81,18 @@ export async function verifyProtectedEnvironment(protection) {
     );
   }
   const fingerprint = environmentFingerprint(current);
-  const unchanged = fingerprint.fileChecksumSha256 === protection.fingerprint.fileChecksumSha256
-    && PROTECTED_ENVIRONMENT_KEYS.every((key) =>
-      fingerprint.protectedValues[key] === protection.fingerprint.protectedValues[key]
-    );
-  if (!unchanged) {
-    throw new EnvironmentProtectionError(
-      'La configurazione server protetta è cambiata; aggiornamento annullato.',
+  const changedKeys = PROTECTED_ENVIRONMENT_KEYS.filter((key) =>
+    fingerprint.protectedValues[key] !== protection.fingerprint.protectedValues[key]
+  );
+  if (changedKeys.length) {
+    const error = new EnvironmentProtectionError(
+      `Configurazione server protetta modificata (${changedKeys.join(', ')}); aggiornamento annullato.`,
       'PRODUCTION_ENVIRONMENT_CHANGED',
     );
+    error.changedKeys = changedKeys;
+    throw error;
   }
-  return { unchanged: true, verifiedKeys: [...PROTECTED_ENVIRONMENT_KEYS] };
+  return { unchanged: true, verifiedKeys: [...PROTECTED_ENVIRONMENT_KEYS], changedKeys: [] };
 }
 
 export async function restoreProtectedEnvironment(protection) {

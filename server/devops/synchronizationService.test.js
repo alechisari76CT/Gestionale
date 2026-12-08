@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   SYNCHRONIZATION_TIMEOUT_MS,
   SYNCHRONIZATION_TYPES,
+  isSynchronizationLocalRequest,
 } from './synchronizationService.js';
 
 test('synchronization exposes exactly four approved directions', () => {
@@ -16,5 +17,13 @@ test('synchronization exposes exactly four approved directions', () => {
 
 test('synchronization operations have a timeout of at least ten minutes', () => {
   assert.ok(SYNCHRONIZATION_TIMEOUT_MS >= 10 * 60 * 1000);
+});
+
+test('synchronization runs can start only from a local backend host', () => {
+  assert.equal(isSynchronizationLocalRequest('127.0.0.1:3001'), true);
+  assert.equal(isSynchronizationLocalRequest('localhost:3001'), true);
+  assert.equal(isSynchronizationLocalRequest('[::1]:3001'), true);
+  assert.equal(isSynchronizationLocalRequest('partyservice.it'), false);
+  assert.equal(isSynchronizationLocalRequest('127.0.0.1.example.com'), false);
 });
 

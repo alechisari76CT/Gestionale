@@ -10,6 +10,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { config } from '../config.js';
 import { isAllowedPackagePath, packageRootEntries, PACKAGE_REQUIRED_FILES } from './packageAllowlist.js';
+import { resolveSynchronizationConfiguration } from './synchronizationConfigurationService.js';
 
 const execFileAsync = promisify(execFile);
 const previews = new Map();
@@ -131,7 +132,8 @@ const uploadRequest = async (url, options, onResponse) => {
 };
 
 const remoteRequest = async (path, body, { user } = {}) => {
-  if (!config.productionDevOpsUrl || !config.publishUploadSecret) {
+  const remote = await resolveSynchronizationConfiguration();
+  if (!remote.productionUrl || !remote.uploadSecret) {
     throw new LocalPublishError('Pubblicazione Aruba non configurata.', 503, 'PUBLISH_REMOTE_UNCONFIGURED');
   }
   const payload = JSON.stringify({
@@ -139,12 +141,12 @@ const remoteRequest = async (path, body, { user } = {}) => {
     publisherId: user.id,
     publisherName: user.display_name || user.username,
   });
-  return uploadRequest(`${config.productionDevOpsUrl.replace(/\/$/, '')}${path}`, {
+  return uploadRequest(`${remote.productionUrl.replace(/\/$/, '')}${path}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'Content-Length': Buffer.byteLength(payload),
-      'X-DevOps-Upload-Secret': config.publishUploadSecret,
+      'X-DevOps-Upload-Secret': remote.uploadSecret,
     },
     body: payload,
   }, (response, resolve, reject) => {
@@ -158,15 +160,19 @@ const remoteRequest = async (path, body, { user } = {}) => {
   });
 };
 
-export async function previewLocalPublish(user) {
+export async function previewLocalPublish(user, { onProgress = null } = {}) {
   if (['production', 'prod'].includes(config.appEnvironment)) {
     throw new LocalPublishError('La pubblicazione Mac → Aruba deve essere avviata dal gestionale locale.', 409, 'PUBLISH_LOCAL_ONLY');
   }
   if (!config.publishEnabled) throw new LocalPublishError('Pubblicazione software disabilitata.', 503, 'PUBLISH_DISABLED');
+  await onProgress?.('tests', 'Esecuzione test locali.', 25);
   await execFileAsync('npm', ['test'], { cwd: process.cwd(), timeout: 300000, windowsHide: true });
+  await onProgress?.('build', 'Avvio build locale.', 40);
   await execFileAsync('npm', ['run', 'build'], { cwd: process.cwd(), timeout: 300000, windowsHide: true });
+  await onProgress?.('package', 'Creazione package software verificato.', 50);
   const prepared = await createSoftwarePackage();
   try {
+    await onProgress?.('authentication', 'Verifica autenticazione Aruba.', 55);
     const ticket = await remoteRequest('/api/devops/upload-ticket', {
       manifest: prepared.manifest,
       checksumSha256: prepared.manifest.checksumSha256,
@@ -211,15 +217,20 @@ export async function publishLocalSoftware(user, previewId, confirmation) {
     throw new LocalPublishError('Anteprima pubblicazione non valida o scaduta.', 409, 'PUBLISH_PREVIEW_INVALID');
   }
   previews.delete(previewId);
+  const remote = await resolveSynchronizationConfiguration();
+  if (!remote.productionUrl || !remote.uploadSecret) {
+    await rm(prepared.temporaryRoot, { recursive: true, force: true });
+    throw new LocalPublishError('Pubblicazione Aruba non configurata.', 503, 'PUBLISH_REMOTE_UNCONFIGURED');
+  }
   try {
     const upload = await uploadRequest(
-      `${config.productionDevOpsUrl.replace(/\/$/, '')}/api/devops/upload-package`,
+      `${remote.productionUrl.replace(/\/$/, '')}/api/devops/upload-package`,
       {
         method: 'POST',
         headers: {
           'Content-Type': 'application/zip',
           'Content-Length': String(prepared.sizeBytes),
-          'X-DevOps-Upload-Secret': config.publishUploadSecret,
+          'X-DevOps-Upload-Secret': remote.uploadSecret,
           'X-DevOps-Upload-Token': prepared.ticket.token,
         },
         timeout: 900000,

@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createReadStream } from 'node:fs';
 import { mkdir, mkdtemp, rm, stat, cp, rename, readdir, copyFile, chmod } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import { pipeline } from 'node:stream/promises';
@@ -168,7 +168,18 @@ export async function createProductionAdapter(overrides = {}) {
         try {
           const response = await fetch(healthUrl, { signal: AbortSignal.timeout(5000) });
           const body = await response.json().catch(() => ({}));
-          if (response.ok && body.status === 'ok') return { healthy: true, attempts: attempt };
+          if (response.ok && body.status === 'ok') {
+            const loginUrl = new URL('/api/auth/login', healthUrl);
+            const loginResponse = await fetch(loginUrl, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ username: '__health_check__', password: randomUUID() }),
+              signal: AbortSignal.timeout(5000),
+            });
+            if (loginResponse.status === 401) {
+              return { healthy: true, loginEndpoint: true, attempts: attempt };
+            }
+          }
         } catch {
           // Retry after PM2 reload.
         }

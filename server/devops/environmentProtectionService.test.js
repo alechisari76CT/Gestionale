@@ -17,6 +17,8 @@ const environmentText = (overrides = {}) => Object.entries({
   VITE_API_URL: 'https://partyservice.it',
   CORS_ORIGIN: 'https://partyservice.it',
   JWT_SECRET: 'secret-value',
+  DEVOPS_UPLOAD_SECRET: 'upload-secret-value',
+  PRODUCTION_DEVOPS_URL: 'https://partyservice.it',
   ADMIN_USERNAME: 'admin',
   ADMIN_PASSWORD: 'password-value',
   ...overrides,
@@ -43,13 +45,37 @@ test('environment protection blocks and restores protected configuration changes
     const original = environmentText();
     await writeFile(path.join(root, '.env'), original);
     const protection = await protectEnvironment(root, 'test-job');
-    await writeFile(path.join(root, '.env'), environmentText({ DATABASE_URL: 'postgresql://wrong/database' }));
+    await writeFile(path.join(root, '.env'), environmentText({
+      DATABASE_URL: 'postgresql://wrong/database',
+      DEVOPS_UPLOAD_SECRET: 'changed-upload-secret',
+    }));
     await assert.rejects(
       verifyProtectedEnvironment(protection),
-      (error) => error instanceof EnvironmentProtectionError && error.code === 'PRODUCTION_ENVIRONMENT_CHANGED',
+      (error) =>
+        error instanceof EnvironmentProtectionError
+        && error.code === 'PRODUCTION_ENVIRONMENT_CHANGED'
+        && error.changedKeys.includes('DATABASE_URL')
+        && error.changedKeys.includes('DEVOPS_UPLOAD_SECRET'),
     );
     await restoreProtectedEnvironment(protection);
     assert.equal(await readFile(path.join(root, '.env'), 'utf8'), original);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('environment protection preserves missing optional protected values', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'gestionale-env-protection-'));
+  try {
+    const text = environmentText({
+      DEVOPS_UPLOAD_SECRET: undefined,
+      PRODUCTION_DEVOPS_URL: undefined,
+    }).split('\n').filter((line) => !line.endsWith('undefined')).join('\n');
+    await writeFile(path.join(root, '.env'), text);
+    const protection = await protectEnvironment(root, 'missing-optional-values');
+    assert.deepEqual(protection.fingerprint.protectedValues.DEVOPS_UPLOAD_SECRET, null);
+    assert.deepEqual(protection.fingerprint.protectedValues.PRODUCTION_DEVOPS_URL, null);
+    await verifyProtectedEnvironment(protection);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

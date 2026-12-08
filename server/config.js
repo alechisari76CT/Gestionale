@@ -29,7 +29,7 @@ export const config = {
   deployHealthIntervalMs: Number(process.env.DEVOPS_HEALTH_INTERVAL_MS || 2000),
   deployCommandTimeoutMs: Number(process.env.DEVOPS_DEPLOY_COMMAND_TIMEOUT_MS || 900000),
   deployRunnerMode: process.env.DEVOPS_DEPLOY_RUNNER_MODE || 'production',
-  productionDevOpsUrl: process.env.PRODUCTION_DEVOPS_URL || (process.env.APP_ENVIRONMENT === 'production' ? '' : 'http://partyservice.it'),
+  productionDevOpsUrl: process.env.PRODUCTION_DEVOPS_URL || '',
   publishUploadSecret: process.env.DEVOPS_UPLOAD_SECRET || '',
   publishMaxCompressedBytes: Number(process.env.DEVOPS_UPLOAD_MAX_BYTES || 157286400),
   publishMaxUncompressedBytes: Number(process.env.DEVOPS_UPLOAD_MAX_UNCOMPRESSED_BYTES || 524288000),

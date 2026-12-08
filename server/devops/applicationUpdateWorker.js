@@ -176,7 +176,7 @@ async function run() {
     } catch (error) {
       await restoreProtectedEnvironment(environmentProtection);
       throw new ApplicationUpdateWorkerError(
-        'Configurazione server cambiata durante l’aggiornamento; stato precedente ripristinato.',
+        `Configurazione server cambiata (${(error.changedKeys || []).join(', ') || 'valori protetti'}); stato precedente ripristinato.`,
         command.label,
         error.code,
       );

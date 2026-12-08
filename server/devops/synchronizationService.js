@@ -9,6 +9,7 @@ import { createManualBackup, verifyBackup, writeDevOpsAudit } from './backupServ
 import { startRestoreTest } from './restoreTestService.js';
 import { createSoftwarePackage } from './localPublishService.js';
 import { runDatabaseRestoreJob } from './databaseRestoreService.js';
+import { resolveSynchronizationConfiguration } from './synchronizationConfigurationService.js';
 
 export const SYNCHRONIZATION_TIMEOUT_MS = 20 * 60 * 1000;
 export const SYNCHRONIZATION_TYPES = Object.freeze({
@@ -212,16 +213,27 @@ export async function restoreIncomingSynchronizationArchive({ body, checksumSha2
   };
 }
 
-export async function startSynchronization(user, kind, direction) {
+export const isSynchronizationLocalRequest = (host) => {
+  let hostname = '';
+  try {
+    hostname = new URL(`http://${String(host || '')}`).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  } catch {
+    return false;
+  }
+  return ['localhost', '127.0.0.1', '::1'].includes(hostname);
+};
+
+export async function startSynchronization(user, kind, direction, options = {}) {
   if (!['admin', 'super_admin'].includes(user?.role)) {
     throw new SynchronizationError('Operazione consentita esclusivamente agli amministratori.', 403, 'SYNC_ADMIN_REQUIRED');
   }
   const type = SYNCHRONIZATION_TYPES[`${kind}:${direction}`];
   if (!type) throw new SynchronizationError('Direzione sincronizzazione non valida.', 422, 'SYNC_DIRECTION_INVALID');
-  if (['pc-to-server', 'server-to-pc'].includes(direction) && config.appEnvironment === 'production') {
+  if (!isSynchronizationLocalRequest(options.requestHost)) {
     throw new SynchronizationError('Apri la copia del gestionale installata sul PC per eseguire questa sincronizzazione.', 409, 'SYNC_REQUIRES_PC');
   }
-  if (!config.productionDevOpsUrl || !config.publishUploadSecret) {
+  const remote = await resolveSynchronizationConfiguration();
+  if (!remote.productionUrl || !remote.uploadSecret) {
     throw new SynchronizationError('La sincronizzazione con l’ambiente online non è ancora configurata.', 503, 'SYNC_REMOTE_UNCONFIGURED');
   }
   const correlationId = randomUUID();
@@ -306,7 +318,7 @@ export async function getSynchronizationEvents(jobId) {
   return rows.map(publicEvent);
 }
 
-export async function getSynchronizationStatus() {
+export async function getSynchronizationStatus(requestHost = '') {
   const [{ rows: jobs }, { rows: backups }] = await Promise.all([
     pool.query(
       `select j.*,coalesce(u.display_name,u.username) as user_name
@@ -322,9 +334,12 @@ export async function getSynchronizationStatus() {
        order by created_at desc limit 5`,
     ),
   ]);
+  const remote = await resolveSynchronizationConfiguration();
   return {
-    localSideAvailable: config.appEnvironment !== 'production',
-    remoteConfigured: Boolean(config.productionDevOpsUrl && config.publishUploadSecret),
+    localSideAvailable: isSynchronizationLocalRequest(requestHost),
+    remoteConfigured: Boolean(remote.productionUrl && remote.uploadSecret),
+    productionUrl: remote.productionUrl || '',
+    secretConfigured: Boolean(remote.uploadSecret),
     jobs: jobs.map(publicJob),
     backups: backups.map((backup) => ({
       id: backup.id,

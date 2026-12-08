@@ -259,7 +259,13 @@ export async function runSoftwareTransition(jobId, user, adapterFactory = create
 
     await addEvent(jobId, 'snapshot_release', 'info', DEPLOY_STEPS[1][2], DEPLOY_STEPS[1][1]);
     snapshotDirectory = await adapter.snapshotCurrent(jobId);
-    await addEvent(jobId, 'configuration_guard', 'success', 'Backup configurazione server creato e valori protetti verificati.', 20);
+    await addEvent(
+      jobId,
+      'configuration_guard',
+      'success',
+      'Backup configurazione creato. Il sistema destinazione conserva DATABASE_URL, JWT_SECRET, CORS_ORIGIN, VITE_API_URL, DEVOPS_UPLOAD_SECRET e PRODUCTION_DEVOPS_URL.',
+      20,
+    );
     await addEvent(jobId, 'prepare_release', 'info', DEPLOY_STEPS[2][2], DEPLOY_STEPS[2][1]);
     releaseDirectory = await adapter.prepareRelease(release.commit_sha, jobId);
     await addEvent(jobId, 'install_dependencies', 'info', 'Installazione dipendenze nella release isolata.', 40);
@@ -296,7 +302,16 @@ export async function runSoftwareTransition(jobId, user, adapterFactory = create
         healthCheck: health,
         artifactFingerprint: fingerprint,
         configurationProtected: true,
-        protectedKeys: ['DATABASE_URL', 'VITE_API_URL', 'CORS_ORIGIN', 'JWT_SECRET', 'ADMIN_USERNAME', 'ADMIN_PASSWORD'],
+        protectedKeys: [
+          'DATABASE_URL',
+          'VITE_API_URL',
+          'CORS_ORIGIN',
+          'JWT_SECRET',
+          'DEVOPS_UPLOAD_SECRET',
+          'PRODUCTION_DEVOPS_URL',
+          'ADMIN_USERNAME',
+          'ADMIN_PASSWORD',
+        ],
         ...(isRollback ? { databaseUnchanged: true, dataInvariants: dataAfter } : {}),
       },
     });
@@ -336,6 +351,15 @@ export async function runSoftwareTransition(jobId, user, adapterFactory = create
           96,
         ).catch(() => {});
       }
+    }
+    if (Array.isArray(error?.changedKeys) && error.changedKeys.length) {
+      await addEvent(
+        jobId,
+        'configuration_guard',
+        'warning',
+        `Valori protetti ignorati e mantenuti dal sistema destinazione: ${error.changedKeys.join(', ')}.`,
+        96,
+      ).catch(() => {});
     }
     if (releaseActivated && adapter && snapshotDirectory) {
       await markJobStatus(jobId, 'rolling_back');
