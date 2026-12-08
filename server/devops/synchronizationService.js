@@ -354,25 +354,38 @@ export async function getSynchronizationStatus(requestHost = '') {
 
 export async function ensureSynchronizationJobAfterRestore(originalJob, db = pool) {
   const { rows: [existing] } = await db.query(
-    'select id from devops_jobs where id=$1',
+    'select id,status,type,environment from devops_jobs where id=$1',
     [originalJob.id],
   );
-  if (existing) return { restored: false, jobId: originalJob.id };
-  await db.query(
+  if (existing) {
+    return {
+      restored: false,
+      jobId: originalJob.id,
+      status: existing.status,
+      type: existing.type,
+      environment: existing.environment,
+    };
+  }
+  const { rowCount } = await db.query(
     `insert into devops_jobs
       (id,type,environment,status,risk_level,progress_percent,current_step,user_id,correlation_id,
        preview,result,error_code,error_message,started_at,completed_at,created_at,updated_at)
-     values ($1,$2,$3,$4,$5,$6,$7,null,$8,$9,$10,$11,$12,$13,$14,$15,now())`,
+     values ($1,$2,$3,$4,$5,$6,$7,null,$8,$9,$10,$11,$12,$13,$14,$15,now())
+     on conflict (id) do nothing`,
     [
       originalJob.id,
       originalJob.type,
       originalJob.environment,
-      originalJob.status,
+      'queued',
       originalJob.risk_level,
       originalJob.progress_percent,
       originalJob.current_step,
       originalJob.correlation_id,
-      originalJob.preview || {},
+      {
+        ...(originalJob.preview || {}),
+        originalStatus: originalJob.status,
+        reconstructedAfterDatabaseSwitch: true,
+      },
       originalJob.result || {},
       originalJob.error_code || null,
       originalJob.error_message || null,
@@ -381,6 +394,6 @@ export async function ensureSynchronizationJobAfterRestore(originalJob, db = poo
       originalJob.created_at || new Date(),
     ],
   );
-  return { restored: true, jobId: originalJob.id };
+  return { restored: rowCount === 1, jobId: originalJob.id, status: 'queued' };
 }
 
