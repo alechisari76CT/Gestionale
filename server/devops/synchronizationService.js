@@ -330,7 +330,20 @@ export async function startSynchronization(user, kind, direction, options = {}) 
     env: { ...process.env, GESTIONALE_SYNC_PARENT_PID: String(process.pid) },
   });
   child.unref();
+  console.error('Synchronization worker spawned.', {
+    jobId: job.id,
+    type: job.type,
+    environment: job.environment,
+    pid: child.pid || null,
+    workerPath,
+  });
   child.once('error', async (error) => {
+    console.error('Synchronization worker spawn failed.', {
+      jobId: job.id,
+      type: job.type,
+      environment: job.environment,
+      error: error.message,
+    });
     await pool.query(
       `update devops_jobs
        set status='failed',error_code='SYNC_WORKER_FAILED',error_message=$2,

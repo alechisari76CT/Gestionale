@@ -194,16 +194,28 @@ const run = async () => {
     [jobId],
   );
   if (!row) throw new Error('Sincronizzazione non disponibile.');
+  const { rows: [claimed] } = await pool.query(
+    `update devops_jobs
+     set status='running',started_at=coalesce(started_at,now()),updated_at=now()
+     where id=$1 and status='queued'
+     returning *`,
+    [jobId],
+  );
+  if (!claimed) throw new Error(`Sincronizzazione ${jobId} non più in stato queued.`);
+  console.error('Synchronization worker claimed job.', {
+    jobId,
+    type: row.type,
+    environment: row.environment,
+    previousStatus: row.status,
+    status: claimed.status,
+    startedAt: claimed.started_at,
+  });
   const user = {
     id: row.actor_id,
     username: row.username,
     display_name: row.display_name,
     role: row.role,
   };
-  await pool.query(
-    "update devops_jobs set status='running',started_at=now(),updated_at=now() where id=$1",
-    [jobId],
-  );
   const operation = String(row.type).replace(/^sync_/, '');
   let result = {};
 
@@ -333,6 +345,15 @@ const run = async () => {
 
 run().catch(async (error) => {
   console.error('Worker sincronizzazione non avviato.', error.message);
+  if (jobId) {
+    await pool.query(
+      `update devops_jobs
+       set status='failed',error_code='SYNC_WORKER_NOT_STARTED',
+           error_message=$2,completed_at=now(),updated_at=now()
+       where id=$1 and status='queued'`,
+      [jobId, error.message],
+    ).catch(() => {});
+  }
   await pool.end().catch(() => {});
 });
 
