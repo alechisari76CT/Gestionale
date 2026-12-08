@@ -438,6 +438,7 @@ export async function getSynchronizationEvents(jobId) {
 }
 
 export async function getSynchronizationStatus(requestHost = '') {
+  await recoverInterruptedSynchronizationJobs();
   const [{ rows: jobs }, { rows: backups }] = await Promise.all([
     pool.query(
       `select j.*,coalesce(u.display_name,u.username) as user_name

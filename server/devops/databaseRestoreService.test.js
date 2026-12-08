@@ -3,11 +3,9 @@ import assert from 'node:assert/strict';
 import { isRestoreBackupEligible } from './databaseRestoreService.js';
 import {
   createRestoreSimulationAdapter,
-  databaseName,
   isManagedRestoreDatabaseName,
   terminateManagedDatabaseBackends,
 } from './databaseRestoreAdapter.js';
-import { config } from '../config.js';
 
 const eligible = {
   status: 'completed',
@@ -75,12 +73,3 @@ test('managed backend termination never targets the configured production databa
   );
 });
 
-test('system database URL resolves operations to the application database', () => {
-  const original = config.databaseUrl;
-  try {
-    config.databaseUrl = 'postgresql://gestionale:gestionale@127.0.0.1:5432/postgres';
-    assert.equal(databaseName(), 'gestionale');
-  } finally {
-    config.databaseUrl = original;
-  }
-});

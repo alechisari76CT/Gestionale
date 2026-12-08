@@ -20,19 +20,13 @@ export class DatabaseRestoreAdapterError extends Error {
 }
 
 const safePrefix = (value) => String(value).replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase();
-const configuredDatabaseName = () => new URL(config.databaseUrl).pathname.replace(/^\//, '');
-const systemDatabaseNames = new Set(['postgres', 'template0', 'template1']);
-const applicationDatabaseOverride = () => process.env.DEVOPS_APPLICATION_DATABASE || 'gestionale';
-export const databaseName = () => {
-  const configured = configuredDatabaseName();
-  return systemDatabaseNames.has(configured) ? applicationDatabaseOverride() : configured;
-};
+export const databaseName = () => new URL(config.databaseUrl).pathname.replace(/^\//, '');
 export const isManagedRestoreDatabaseName = (name) => {
   const stagePrefix = safePrefix(config.restoreDatabasePrefix);
   const recoveryPrefix = safePrefix(config.restoreRecoveryPrefix);
   return /^[a-z0-9_]+$/.test(name)
     && (name.startsWith(stagePrefix) || name.startsWith(recoveryPrefix))
-    && name !== configuredDatabaseName();
+    && name !== databaseName();
 };
 const quoteName = (name) => {
   if (!isManagedRestoreDatabaseName(name) && name !== databaseName()) {
@@ -96,7 +90,7 @@ const databaseInventory = async (client) => {
 export const terminateManagedDatabaseBackends = async (
   client,
   targetDatabase,
-  { productionDatabase = applicationDatabaseOverride(), reason = 'managed-database-cleanup' } = {},
+  { productionDatabase = databaseName(), reason = 'managed-database-cleanup' } = {},
 ) => {
   if (targetDatabase === productionDatabase || !isManagedRestoreDatabaseName(targetDatabase)) {
     throw new DatabaseRestoreAdapterError(
@@ -203,12 +197,6 @@ export async function createProductionRestoreAdapter() {
     async switchDatabase(stageName, jobId) {
       if (!isManagedRestoreDatabaseName(stageName)) throw new DatabaseRestoreAdapterError('Stage database non autorizzato.', 'RESTORE_DATABASE_NAME_INVALID');
       const currentName = databaseName();
-      if (systemDatabaseNames.has(currentName)) {
-        throw new DatabaseRestoreAdapterError(
-          `Switch vietato sul database di sistema ${currentName}.`,
-          'RESTORE_SYSTEM_DATABASE_PROTECTED',
-        );
-      }
       const recoveryName = generatedName(config.restoreRecoveryPrefix, jobId);
       const admin = controlPool();
       const client = await admin.connect();
@@ -295,12 +283,6 @@ export async function createProductionRestoreAdapter() {
     async switchToRecovery(recoveryStage, jobId) {
       if (!isManagedRestoreDatabaseName(recoveryStage)) throw new DatabaseRestoreAdapterError('Database recovery non autorizzato.', 'RESTORE_DATABASE_NAME_INVALID');
       const currentName = databaseName();
-      if (systemDatabaseNames.has(currentName)) {
-        throw new DatabaseRestoreAdapterError(
-          `Recovery vietato sul database di sistema ${currentName}.`,
-          'RESTORE_SYSTEM_DATABASE_PROTECTED',
-        );
-      }
       const failedName = generatedName(`${config.restoreRecoveryPrefix}failed_`, jobId);
       const admin = controlPool();
       const client = await admin.connect();

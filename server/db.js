@@ -2,15 +2,7 @@ import pg from 'pg';
 import { config } from './config.js';
 
 const { Pool } = pg;
-const SYSTEM_DATABASE_NAMES = new Set(['postgres', 'template0', 'template1']);
-export const applicationDatabaseUrl = () => {
-  const url = new URL(config.databaseUrl);
-  const configured = decodeURIComponent(url.pathname.replace(/^\//, ''));
-  if (!SYSTEM_DATABASE_NAMES.has(configured)) return url.toString();
-  url.pathname = `/${process.env.DEVOPS_APPLICATION_DATABASE || 'gestionale'}`;
-  return url.toString();
-};
-export let pool = new Pool({ connectionString: applicationDatabaseUrl() });
+export let pool = new Pool({ connectionString: config.databaseUrl });
 const attachPoolErrorHandler = (activePool) => {
   activePool.on('error', (error) => {
     console.error('Connessione PostgreSQL inattesa terminata.', {
@@ -29,7 +21,7 @@ export const closeApplicationPool = async () => {
 };
 
 export const reopenApplicationPool = () => {
-  pool = new Pool({ connectionString: applicationDatabaseUrl() });
+  pool = new Pool({ connectionString: config.databaseUrl });
   attachPoolErrorHandler(pool);
   return pool;
 };
@@ -50,7 +42,7 @@ export const selectRecoveryDatabaseCandidate = (validCandidates) => {
 };
 
 export async function recoverMissingApplicationDatabase() {
-  const url = new URL(applicationDatabaseUrl());
+  const url = new URL(config.databaseUrl);
   const productionName = decodeURIComponent(url.pathname.replace(/^\//, ''));
   if (!productionName) throw new Error('DATABASE_URL non contiene il database applicativo.');
   const controlUrl = new URL(url);

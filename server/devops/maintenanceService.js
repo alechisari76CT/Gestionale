@@ -37,6 +37,24 @@ const publicMaintenance = (row, { includeOperationId = true } = {}) => ({
 });
 
 export async function getActiveMaintenance(client = pool) {
+  const { rows: orphaned } = await client.query(
+    `update devops_maintenance m
+     set active=false,deactivated_at=now(),updated_at=now()
+     where m.active
+       and m.operation_type='restore_database'
+       and not exists (
+         select 1 from devops_jobs j
+         where j.id=m.operation_id
+           and j.status in ('running','rolling_back')
+       )
+     returning id,operation_id`,
+  );
+  if (orphaned.length) {
+    console.error('Orphaned restore maintenance deactivated on read.', {
+      count: orphaned.length,
+      maintenance: orphaned,
+    });
+  }
   const { rows: [row] } = await client.query(
     `select m.*,coalesce(u.display_name,u.username) as activated_by_name
      from devops_maintenance m
