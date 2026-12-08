@@ -140,9 +140,10 @@ const postgresCommand = async (tool, { outputFile } = {}) => {
   return {
     command: resolved.command,
     mode: resolved.mode,
+    container: resolved.container || null,
     args: commandArguments(resolved, tool, outputFile
       ? ['--format=custom', '--no-owner', '--no-privileges']
-      : resolved.mode === 'docker' ? ['--list', '-'] : ['--list']),
+      : ['--list']),
     environment: commandEnvironment(resolved, environment),
   };
 };
@@ -162,14 +163,23 @@ const checksumFile = async (filePath) => {
 };
 
 const validateCustomArchive = async (filePath) => {
+  let dockerArchivePath = null;
+  let prepared = null;
   try {
-    const prepared = await postgresCommand('pg_restore');
-    await runCommand(prepared.command, prepared.mode === 'docker'
-      ? prepared.args
-      : [...prepared.args, filePath], {
-      env: prepared.environment,
-      inputFile: prepared.mode === 'docker' ? filePath : undefined,
-    });
+    prepared = await postgresCommand('pg_restore');
+    if (prepared.mode === 'docker') {
+      dockerArchivePath = `/tmp/gestionale-validate-${randomUUID()}.dump`;
+      await runCommand('docker', [
+        'cp',
+        filePath,
+        `${prepared.container}:${dockerArchivePath}`,
+      ]);
+    }
+    await runCommand(
+      prepared.command,
+      [...prepared.args, prepared.mode === 'docker' ? dockerArchivePath : filePath],
+      { env: prepared.environment },
+    );
   } catch (error) {
     if (error.code === 'ENOENT') {
       throw new BackupServiceError('pg_restore non disponibile sul server.', 503, 'PG_RESTORE_UNAVAILABLE');
@@ -195,6 +205,16 @@ const validateCustomArchive = async (filePath) => {
       stderr: diagnosticError.stderr,
     });
     throw diagnosticError;
+  } finally {
+    if (dockerArchivePath && prepared?.container) {
+      await runCommand('docker', [
+        'exec',
+        prepared.container,
+        'rm',
+        '-f',
+        dockerArchivePath,
+      ]).catch(() => {});
+    }
   }
 };
 

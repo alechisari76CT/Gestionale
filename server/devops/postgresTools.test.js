@@ -70,7 +70,7 @@ test('Docker pg_restore is selected for the same version when the host client is
   assert.equal(command.mode, 'docker');
   assert.equal(command.container, 'gestionale-postgres-1');
   assert.deepEqual(
-    commandArguments(command, 'pg_restore', ['--list', '-']),
+    commandArguments(command, 'pg_restore', ['--list', '/tmp/validation.dump']),
     [
       'exec', '-i',
       '-e', 'PGPASSWORD',
@@ -79,7 +79,7 @@ test('Docker pg_restore is selected for the same version when the host client is
       'gestionale-postgres-1',
       'pg_restore',
       '--list',
-      '-',
+      '/tmp/validation.dump',
     ],
   );
 });
