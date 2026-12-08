@@ -1,0 +1,339 @@
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { config } from '../config.js';
+import { pool } from '../db.js';
+import { createManualBackup, verifyBackup, writeDevOpsAudit } from './backupService.js';
+import { startRestoreTest } from './restoreTestService.js';
+import { createSoftwarePackage } from './localPublishService.js';
+import { runDatabaseRestoreJob } from './databaseRestoreService.js';
+
+export const SYNCHRONIZATION_TIMEOUT_MS = 20 * 60 * 1000;
+export const SYNCHRONIZATION_TYPES = Object.freeze({
+  'application:pc-to-server': 'sync_application_pc_to_server',
+  'application:server-to-pc': 'sync_application_server_to_pc',
+  'archives:pc-to-server': 'sync_archives_pc_to_server',
+  'archives:server-to-pc': 'sync_archives_server_to_pc',
+});
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export class SynchronizationError extends Error {
+  constructor(message, statusCode = 500, code = 'SYNCHRONIZATION_ERROR') {
+    super(message);
+    this.name = 'SynchronizationError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+const publicJob = (row) => ({
+  id: row.id,
+  kind: String(row.type || '').startsWith('sync_application_') ? 'application' : 'archives',
+  direction: String(row.type || '').endsWith('pc_to_server') ? 'pc-to-server' : 'server-to-pc',
+  status: row.status,
+  progressPercent: row.progress_percent,
+  currentStep: row.current_step,
+  result: row.result || {},
+  errorCode: row.error_code,
+  errorMessage: row.error_message,
+  user: row.user_name || null,
+  startedAt: row.started_at,
+  completedAt: row.completed_at,
+  createdAt: row.created_at,
+});
+
+const publicEvent = (row) => ({
+  id: row.id,
+  step: row.step,
+  level: row.level,
+  message: row.message,
+  progressPercent: row.progress_percent,
+  createdAt: row.created_at,
+});
+
+export const addSynchronizationEvent = async (jobId, step, level, message, progressPercent) => {
+  await pool.query(
+    `insert into devops_job_events(job_id,step,level,message,progress_percent)
+     values ($1,$2,$3,$4,$5)`,
+    [jobId, step, level, message, progressPercent],
+  );
+  await pool.query(
+    `update devops_jobs set current_step=$2,progress_percent=$3,updated_at=now() where id=$1`,
+    [jobId, step, progressPercent],
+  );
+};
+
+export async function runVerifiedBackup(user) {
+  const backup = await createManualBackup(user);
+  const verified = await verifyBackup(backup.id, user);
+  const restoreTest = await startRestoreTest(verified.id, user);
+  if (restoreTest.status !== 'passed' || !['pass', 'pass_with_warning'].includes(restoreTest.confidence)) {
+    throw new SynchronizationError('Il backup automatico non è utilizzabile per il ripristino.', 422, 'SYNC_BACKUP_INVALID');
+  }
+  return { backup: verified, restoreTest };
+}
+
+export async function createIncomingArchiveBackup({ body, checksumSha256, fileName, user }) {
+  if (!Buffer.isBuffer(body) || !body.length) {
+    throw new SynchronizationError('Archivio ricevuto non valido.', 422, 'SYNC_ARCHIVE_INVALID');
+  }
+  if (!/^[0-9a-f]{64}$/i.test(String(checksumSha256 || ''))) {
+    throw new SynchronizationError('Checksum archivio non valido.', 422, 'SYNC_ARCHIVE_CHECKSUM_INVALID');
+  }
+  const { createHash } = await import('node:crypto');
+  const actualChecksum = createHash('sha256').update(body).digest('hex');
+  if (actualChecksum !== String(checksumSha256).toLowerCase()) {
+    throw new SynchronizationError('Checksum archivio non coerente.', 422, 'SYNC_ARCHIVE_CHECKSUM_MISMATCH');
+  }
+  const directory = path.resolve(process.cwd(), config.backupDirectory, 'synchronized-imports');
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const id = randomUUID();
+  const safeName = String(fileName || `sincronizzazione-${id}.dump.gz`).replace(/[^a-zA-Z0-9_.-]/g, '_');
+  const storagePath = path.join(directory, `${id}-${safeName}`);
+  await writeFile(storagePath, body, { mode: 0o600, flag: 'wx' });
+  const database = new URL(config.databaseUrl);
+  let createdBackupId = null;
+  try {
+    const { rows: [backup] } = await pool.query(
+      `insert into devops_backups
+        (file_name,storage_path,environment,database_name,backup_type,format,compression,
+         size_bytes,checksum_sha256,integrity_status,status,created_by,completed_at)
+       values ($1,$2,$3,$4,'manual','pg-custom','gzip',$5,$6,'valid','completed',$7,now())
+       returning id`,
+      [
+        path.basename(storagePath),
+        storagePath,
+        config.appEnvironment,
+        decodeURIComponent(database.pathname.replace(/^\//, '')),
+        body.length,
+        actualChecksum,
+        user?.id || null,
+      ],
+    );
+    createdBackupId = backup.id;
+    const verified = await verifyBackup(backup.id, user);
+    const restoreTest = await startRestoreTest(verified.id, user);
+    if (restoreTest.status !== 'passed' || !['pass', 'pass_with_warning'].includes(restoreTest.confidence)) {
+      throw new SynchronizationError('L’archivio ricevuto non supera il controllo di ripristino.', 422, 'SYNC_ARCHIVE_RESTORE_TEST_FAILED');
+    }
+    return { backup: verified, restoreTest, storagePath };
+  } catch (error) {
+    await rm(storagePath, { force: true });
+    if (createdBackupId) await pool.query('delete from devops_backups where id=$1', [createdBackupId]).catch(() => {});
+    throw error;
+  }
+}
+
+export async function getSynchronizationActor(publisherId, publisherName) {
+  const { rows: [actor] } = await pool.query(
+    `select id,username,display_name,role
+     from users
+     where active and role in ('admin','super_admin')
+       and ($1='' or id::text=$1 or display_name=$2 or username=$2)
+     order by id limit 1`,
+    [String(publisherId || ''), String(publisherName || '')],
+  );
+  if (actor) return actor;
+  const { rows: [admin] } = await pool.query(
+    "select id,username,display_name,role from users where active and role in ('admin','super_admin') order by id limit 1",
+  );
+  if (!admin) throw new SynchronizationError('Nessun amministratore disponibile per la sincronizzazione.', 503, 'SYNC_ADMIN_UNAVAILABLE');
+  return admin;
+}
+
+export async function prepareSoftwareSynchronizationExport(user) {
+  const preventive = await runVerifiedBackup(user);
+  const prepared = await createSoftwarePackage();
+  await writeDevOpsAudit({
+    correlationId: randomUUID(),
+    operation: 'synchronization.software.exported',
+    userId: user.id,
+    status: 'success',
+    message: 'Pacchetto applicazione preparato dopo backup verificato.',
+    riskOperation: 'deploy.publish',
+    metadata: {
+      backupId: preventive.backup.id,
+      version: prepared.manifest.version,
+      checksumSha256: prepared.manifest.checksumSha256,
+      fileCount: prepared.fileCount,
+    },
+  });
+  return { ...prepared, preventive };
+}
+
+export async function prepareArchiveSynchronizationExport(user) {
+  const preventive = await runVerifiedBackup(user);
+  const { rows: [backup] } = await pool.query(
+    'select id,storage_path,file_name,size_bytes,checksum_sha256 from devops_backups where id=$1',
+    [preventive.backup.id],
+  );
+  return { backup, restoreTest: preventive.restoreTest, preventive };
+}
+
+export async function restoreIncomingSynchronizationArchive({ body, checksumSha256, fileName, user }) {
+  const preventive = await runVerifiedBackup(user);
+  const imported = await createIncomingArchiveBackup({ body, checksumSha256, fileName, user });
+  const correlationId = randomUUID();
+  const { rows: [job] } = await pool.query(
+    `insert into devops_jobs
+      (type,environment,status,risk_level,user_id,correlation_id,preview,current_step,started_at)
+     values ('restore_database',$1,'running','critical',$2,$3,$4,'restore.started',now())
+     returning *`,
+    [
+      config.appEnvironment,
+      user.id,
+      correlationId,
+      {
+        operation: 'restore_database',
+        backup: { id: imported.backup.id },
+        source: 'synchronization',
+        preventiveBackupId: preventive.backup.id,
+      },
+    ],
+  );
+  await runDatabaseRestoreJob(job.id, user);
+  const { rows: [finalJob] } = await pool.query('select status,result,error_code,error_message from devops_jobs where id=$1', [job.id]);
+  if (finalJob?.status !== 'succeeded') {
+    throw new SynchronizationError(
+      finalJob?.error_message || 'Ripristino archivi non completato.',
+      409,
+      finalJob?.error_code || 'SYNC_ARCHIVE_RESTORE_FAILED',
+    );
+  }
+  return {
+    status: 'completed',
+    preventiveBackupId: preventive.backup.id,
+    importedBackupId: imported.backup.id,
+    restoreJobId: job.id,
+    result: finalJob.result || {},
+  };
+}
+
+export async function startSynchronization(user, kind, direction) {
+  if (!['admin', 'super_admin'].includes(user?.role)) {
+    throw new SynchronizationError('Operazione consentita esclusivamente agli amministratori.', 403, 'SYNC_ADMIN_REQUIRED');
+  }
+  const type = SYNCHRONIZATION_TYPES[`${kind}:${direction}`];
+  if (!type) throw new SynchronizationError('Direzione sincronizzazione non valida.', 422, 'SYNC_DIRECTION_INVALID');
+  if (['pc-to-server', 'server-to-pc'].includes(direction) && config.appEnvironment === 'production') {
+    throw new SynchronizationError('Apri la copia del gestionale installata sul PC per eseguire questa sincronizzazione.', 409, 'SYNC_REQUIRES_PC');
+  }
+  if (!config.productionDevOpsUrl || !config.publishUploadSecret) {
+    throw new SynchronizationError('La sincronizzazione con l’ambiente online non è ancora configurata.', 503, 'SYNC_REMOTE_UNCONFIGURED');
+  }
+  const correlationId = randomUUID();
+  let job;
+  try {
+    const { rows } = await pool.query(
+      `insert into devops_jobs
+        (type,environment,status,risk_level,user_id,correlation_id,preview,current_step)
+       values ($1,$2,'queued','critical',$3,$4,$5,'backup')
+       returning *`,
+      [
+        type,
+        config.appEnvironment,
+        user.id,
+        correlationId,
+        {
+          kind,
+          direction,
+          automaticBackup: true,
+          softwareOnly: kind === 'application',
+          databaseReplacement: kind === 'archives',
+        },
+      ],
+    );
+    job = rows[0];
+  } catch (error) {
+    if (error.code === '23505') {
+      throw new SynchronizationError('È già in corso un’altra sincronizzazione.', 409, 'SYNC_IN_PROGRESS');
+    }
+    throw error;
+  }
+  await addSynchronizationEvent(job.id, 'backup', 'info', 'Backup automatico obbligatorio in preparazione.', 5);
+  await writeDevOpsAudit({
+    correlationId,
+    operation: 'synchronization.started',
+    userId: user.id,
+    status: 'started',
+    message: `Sincronizzazione ${kind} ${direction} avviata.`,
+    riskOperation: kind === 'application' ? 'deploy.publish' : 'database.restore',
+    metadata: { jobId: job.id, kind, direction },
+  });
+  const workerPath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'synchronizationWorker.js');
+  const child = spawn(process.execPath, [workerPath, job.id], {
+    cwd: process.cwd(),
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+    env: { ...process.env, GESTIONALE_SYNC_PARENT_PID: String(process.pid) },
+  });
+  child.unref();
+  child.once('error', async (error) => {
+    await pool.query(
+      `update devops_jobs
+       set status='failed',error_code='SYNC_WORKER_FAILED',error_message=$2,
+           completed_at=now(),updated_at=now()
+       where id=$1 and status='queued'`,
+      [job.id, `Avvio sincronizzazione non riuscito: ${error.message}`],
+    ).catch(() => {});
+  });
+  return getSynchronizationJob(job.id);
+}
+
+export async function getSynchronizationJob(jobId) {
+  if (!UUID_PATTERN.test(String(jobId))) throw new SynchronizationError('ID sincronizzazione non valido.', 400, 'SYNC_JOB_ID_INVALID');
+  const { rows: [row] } = await pool.query(
+    `select j.*,coalesce(u.display_name,u.username) as user_name
+     from devops_jobs j
+     left join users u on u.id=j.user_id
+     where j.id=$1 and j.type like 'sync_%'`,
+    [jobId],
+  );
+  if (!row) throw new SynchronizationError('Sincronizzazione non trovata.', 404, 'SYNC_JOB_NOT_FOUND');
+  return publicJob(row);
+}
+
+export async function getSynchronizationEvents(jobId) {
+  await getSynchronizationJob(jobId);
+  const { rows } = await pool.query(
+    'select * from devops_job_events where job_id=$1 order by created_at,id',
+    [jobId],
+  );
+  return rows.map(publicEvent);
+}
+
+export async function getSynchronizationStatus() {
+  const [{ rows: jobs }, { rows: backups }] = await Promise.all([
+    pool.query(
+      `select j.*,coalesce(u.display_name,u.username) as user_name
+       from devops_jobs j
+       left join users u on u.id=j.user_id
+       where j.type like 'sync_%'
+       order by j.created_at desc
+       limit 10`,
+    ),
+    pool.query(
+      `select id,created_at,created_by,integrity_status,restore_test_status,restore_confidence,status
+       from devops_backups
+       order by created_at desc limit 5`,
+    ),
+  ]);
+  return {
+    localSideAvailable: config.appEnvironment !== 'production',
+    remoteConfigured: Boolean(config.productionDevOpsUrl && config.publishUploadSecret),
+    jobs: jobs.map(publicJob),
+    backups: backups.map((backup) => ({
+      id: backup.id,
+      createdAt: backup.created_at,
+      integrityStatus: backup.integrity_status,
+      restoreTestStatus: backup.restore_test_status,
+      restoreConfidence: backup.restore_confidence,
+      status: backup.status,
+    })),
+  };
+}
+

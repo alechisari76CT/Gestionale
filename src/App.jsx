@@ -15,11 +15,13 @@ import {
   Menu,
   PartyPopper,
   Search,
+  RefreshCw,
   Settings as SettingsIcon,
   Sparkles,
   Warehouse as WarehouseIcon,
   Users,
   X,
+  Wrench,
 } from 'lucide-react';
 import PartyHouse from './sections/PartyHouse';
 import Laboratorio from './sections/Laboratorio';
@@ -36,6 +38,7 @@ import PasswordChange from './PasswordChange';
 import { api } from './api';
 import MovementModalPreview from './sections/Cash/MovementModalPreview';
 import RoomAssistant from './RoomAssistant';
+import Synchronization from './sections/Synchronization';
 
 const sections = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -47,6 +50,7 @@ const sections = [
   { id: 'cash', label: 'Cassa', icon: WalletCards },
   { id: 'tasks', label: 'Compiti', icon: ClipboardCheck },
   { id: 'settings', label: 'Impostazioni', icon: SettingsIcon },
+  { id: 'sync', label: 'SINCRONIZZAZIONE', icon: RefreshCw, administrationOnly: true },
 ];
 
 const summary = [
@@ -55,6 +59,51 @@ const summary = [
   { label: 'Clienti', value: '0', note: 'Aggiungi il primo cliente', icon: Users, tone: 'orange' },
   { label: 'Prodotti', value: '0', note: 'Inventario vuoto', icon: Boxes, tone: 'blue' },
 ];
+
+const formatMaintenanceDuration = (startedAt, now) => {
+  const seconds = Math.max(0, Math.floor((now - new Date(startedAt).getTime()) / 1000));
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const remainingSeconds = seconds % 60;
+  return `${days ? `${days}g ` : ''}${String(hours).padStart(2, '0')}h ${String(minutes).padStart(2, '0')}m ${String(remainingSeconds).padStart(2, '0')}s`;
+};
+
+function MaintenanceBanner({ maintenance, now }) {
+  if (!maintenance?.active) return null;
+  return <div className="maintenance-global-banner" role="status">
+    <div className="maintenance-global-icon"><Wrench size={20} /></div>
+    <div>
+      <strong>🟡 Sistema in manutenzione</strong>
+      <span>{maintenance.reason}</span>
+      <small>
+        Attiva dal {new Date(maintenance.activatedAt).toLocaleString('it-IT')}
+        {' · '}da {formatMaintenanceDuration(maintenance.activatedAt, now)}
+        {maintenance.activatedBy ? ` · ${maintenance.activatedBy}` : ''}
+        {maintenance.operationType ? ` · ${maintenance.operationType}` : ''}
+      </small>
+    </div>
+  </div>;
+}
+
+function MaintenanceLockPage({ maintenance, now, signOut }) {
+  return <div className="login-page maintenance-lock-page">
+    <section className="login-card maintenance-lock-card">
+      <div className="maintenance-lock-icon"><Wrench size={30} /></div>
+      <p className="eyebrow">MANUTENZIONE SISTEMA</p>
+      <h1>Gestionale temporaneamente non disponibile</h1>
+      <p>Le modifiche operative sono state sospese per proteggere i dati durante l’intervento.</p>
+      <dl>
+        <div><dt>Motivo</dt><dd>{maintenance.reason || 'Manutenzione programmata'}</dd></div>
+        <div><dt>Attivata il</dt><dd>{maintenance.activatedAt ? new Date(maintenance.activatedAt).toLocaleString('it-IT') : '—'}</dd></div>
+        <div><dt>Tempo trascorso</dt><dd>{maintenance.activatedAt ? formatMaintenanceDuration(maintenance.activatedAt, now) : '—'}</dd></div>
+        <div><dt>Operazione in corso</dt><dd>{maintenance.operationType || 'Manutenzione amministrativa'}</dd></div>
+      </dl>
+      <div className="maintenance-lock-note">Gli amministratori possono continuare ad accedere. La sessione verrà riabilitata appena la manutenzione viene disattivata.</div>
+      <button className="secondary-button" onClick={signOut}>Esci</button>
+    </section>
+  </div>;
+}
 
 function Dashboard({ onNavigate, role, allowedIds }) {
   const areas = [
@@ -179,7 +228,8 @@ function Dashboard({ onNavigate, role, allowedIds }) {
 
 function App() {
   if (new URLSearchParams(window.location.search).has('movement-preview')) return <MovementModalPreview />;
-  const { session, profile, loading, configured, can, signOut } = useAuth();
+  const { session, profile, loading, configured, can, signOut, maintenance } = useAuth();
+  const [maintenanceNow, setMaintenanceNow] = useState(Date.now());
   const eventIdFromUrl = new URLSearchParams(window.location.search).get('event');
   useEffect(() => {
     if (!eventIdFromUrl) return;
@@ -200,9 +250,18 @@ function App() {
   const [feedback, setFeedback] = useState('');
   const [satelliteNotice, setSatelliteNotice] = useState(null);
   const [satelliteApprovalNotice, setSatelliteApprovalNotice] = useState(null);
-  const CurrentSection = { partyhouse: PartyHouse, laboratorio: Laboratorio, mascotte: Mascotte, warehouse: Warehouse, 'external-services': ExternalServices, cash: Cash, tasks: Tasks, settings: Settings }[active];
+  useEffect(() => {
+    if (!maintenance?.active) return undefined;
+    const timer = window.setInterval(() => setMaintenanceNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [maintenance?.active, maintenance?.activatedAt]);
+  const CurrentSection = { partyhouse: PartyHouse, laboratorio: Laboratorio, mascotte: Mascotte, warehouse: Warehouse, 'external-services': ExternalServices, cash: Cash, tasks: Tasks, settings: Settings, sync: Synchronization }[active];
 
   const navigate = (section, requestedPartyTab = 'clients') => {
+    if (section === 'sync' && !['admin', 'super_admin'].includes(profile?.role)) {
+      setFeedback('Sincronizzazione riservata agli amministratori autorizzati.');
+      return;
+    }
     const ownSatelliteOnly = section === 'cash' && profile?.role === 'user';
     if (configured && !ownSatelliteOnly && !can(section, 'access')) {
       setFeedback('Non hai i permessi per accedere a questa area.');
@@ -332,6 +391,9 @@ function App() {
   if (configured && !session) return <Login />;
   if (configured && profile && !profile.active) return <div className="login-page"><section className="login-card"><h1>Account sospeso</h1><p>Contatta l’amministratore per riattivare l’accesso.</p><button className="secondary-button" onClick={signOut}>Esci</button></section></div>;
   if (configured && profile?.must_change_password) return <PasswordChange />;
+  if (configured && maintenance?.active && !['admin', 'super_admin'].includes(profile?.role)) {
+    return <MaintenanceLockPage maintenance={maintenance} now={maintenanceNow} signOut={signOut} />;
+  }
   if (configured && profile?.permissions?.category === 'room_assistant') return <RoomAssistant />;
 
   return (
@@ -345,7 +407,7 @@ function App() {
 
         <nav>
           <p className="nav-label">MENU PRINCIPALE</p>
-          {sections.filter(({ id, adminOnly }) => (!adminOnly || profile?.role === 'admin') && (!configured || can(id, 'access')) && !(configured && profile?.role === 'user' && id === 'cash')).map(({ id, label, icon: Icon }) => (
+          {sections.filter(({ id, adminOnly, administrationOnly }) => (!administrationOnly || ['admin', 'super_admin'].includes(profile?.role)) && (!adminOnly || profile?.role === 'admin') && (!configured || can(id, 'access') || administrationOnly) && !(configured && profile?.role === 'user' && id === 'cash')).map(({ id, label, icon: Icon }) => (
             <button
               key={id}
               className={active === id ? 'nav-item active' : 'nav-item'}
@@ -364,7 +426,7 @@ function App() {
 
         <div className="profile">
           <div className="avatar">{profile?.username?.slice(0, 2).toUpperCase() || 'AC'}</div>
-          <div><strong>{profile?.display_name || 'Amministratore'}</strong><span>{profile?.role === 'admin' ? 'Amministratore' : profile?.permissions?.category === 'room_assistant' ? 'Assistente Sala' : 'Utente'}</span></div>
+          <div><strong>{profile?.display_name || 'Amministratore'}</strong><span>{profile?.role === 'super_admin' ? 'Super amministratore' : profile?.role === 'admin' ? 'Amministratore' : profile?.permissions?.category === 'room_assistant' ? 'Assistente Sala' : 'Utente'}</span></div>
           {configured && <button className="profile-logout" onClick={signOut}>Esci</button>}
         </div>
       </aside>
@@ -373,6 +435,7 @@ function App() {
       {taskNotice && <div className="task-popup" role="alert"><CircleAlert size={20} /><div><strong>{taskNotice} compiti da controllare</strong><span>Ci sono attività di oggi o scadute.</span></div><button onClick={() => navigate('tasks')}>Apri compiti</button><button className="popup-close" onClick={() => setTaskNotice(false)} aria-label="Chiudi avviso"><X size={15} /></button></div>}
 
       <main>
+        <MaintenanceBanner maintenance={maintenance} now={maintenanceNow} />
         <header className="topbar">
           <button className="mobile-menu" onClick={() => setMobileMenu(true)} aria-label="Apri menu"><Menu /></button>
           <div className="search-box">

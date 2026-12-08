@@ -4,11 +4,52 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
+import { timingSafeEqual } from 'node:crypto';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
 import { config } from './config.js';
 import { initializeDatabase, pool } from './db.js';
 import { addWorkingDays, configurationFeasibility, processMachineAvailability, resolveCatalogCommercials, validateCatalogOffer } from './catalogOrderRules.js';
+import { getBuildInformation, getNormalizedInventory, getNormalizedResources, getNormalizedServices } from './devops/statusAdapter.js';
+import { BackupServiceError, createManualBackup, listBackups, verifyBackup } from './devops/backupService.js';
+import { getBackupScheduleStatus, initializeBackupScheduler, stopBackupScheduler } from './devops/backupScheduler.js';
+import { getRiskCatalog } from './devops/riskCatalog.js';
+import { activateMaintenance, canModifyDuringMaintenance, deactivateMaintenance, getActiveMaintenance, MaintenanceServiceError } from './devops/maintenanceService.js';
+import { cleanupOrphanedRestoreTests, getRestoreTest, listRestoreTests, RestoreTestServiceError, startRestoreTest } from './devops/restoreTestService.js';
+import { BackupDownloadError, completeDownload, consumeDownloadToken, createDownloadTicket, failDownload } from './devops/backupDownloadService.js';
+import { getCurrentRelease, listReleases, refreshReleases, VersioningError } from './devops/versioningService.js';
+import { executeDeploy, getDeployJob, getDeployJobEvents, listDeployJobs, previewDeploy, recoverInterruptedDeployJobs, DeployServiceError } from './devops/deployService.js';
+import { createRollbackChallenge, executeRollback, previewRollback, RollbackServiceError } from './devops/rollbackService.js';
+import {
+  createDatabaseRestoreChallenge,
+  executeDatabaseRestore,
+  listEligibleRestoreBackups,
+  previewDatabaseRestore,
+  recoverInterruptedDatabaseRestoreJobs,
+  DatabaseRestoreError,
+} from './devops/databaseRestoreService.js';
+import { cleanupLocalPublishPreviews, previewLocalPublish, publishLocalSoftware, LocalPublishError } from './devops/localPublishService.js';
+import { receiveAndDeployPackage, requestPackageUploadTicket, PackageUploadError } from './devops/packageUploadService.js';
+import {
+  getApplicationUpdateEvents,
+  getApplicationUpdateJob,
+  startApplicationUpdate,
+  ApplicationUpdateError,
+} from './devops/applicationUpdateService.js';
+import {
+  getSynchronizationActor,
+  getSynchronizationEvents,
+  getSynchronizationJob,
+  getSynchronizationStatus,
+  prepareArchiveSynchronizationExport,
+  prepareSoftwareSynchronizationExport,
+  restoreIncomingSynchronizationArchive,
+  runVerifiedBackup,
+  startSynchronization,
+  SynchronizationError,
+} from './devops/synchronizationService.js';
 
 await initializeDatabase();
 const app = express();
@@ -222,6 +263,16 @@ const authenticate = async (request, response, next) => {
     const { rows: [user] } = await pool.query('select * from users where id=$1', [payload.sub]);
     if (!user?.active) return response.status(401).json({ message: 'Accesso non autorizzato.' });
     request.user = user;
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method) && !canModifyDuringMaintenance(user, request.path)) {
+      const maintenance = await getActiveMaintenance();
+      if (maintenance.active) {
+        return response.status(503).json({
+          code: 'MAINTENANCE_MODE_ACTIVE',
+          message: `Sistema in manutenzione. ${maintenance.reason}`,
+          maintenance,
+        });
+      }
+    }
     next();
   } catch {
     response.status(401).json({ message: 'Sessione scaduta o non valida.' });
@@ -229,6 +280,23 @@ const authenticate = async (request, response, next) => {
 };
 const adminOnly = (request, response, next) => {
   if (request.user.role !== 'admin') return response.status(403).json({ message: 'Richiesto accesso amministratore.' });
+  next();
+};
+const devOpsReadOnly = (request, response, next) => {
+  if (!['admin', 'super_admin'].includes(request.user.role)) {
+    return response.status(403).json({ message: 'Richiesto accesso DevOps.' });
+  }
+  next();
+};
+const uploadPublisherOnly = (request, response, next) => {
+  const expected = Buffer.from(String(config.publishUploadSecret || ''));
+  const received = Buffer.from(String(request.headers['x-devops-upload-secret'] || ''));
+  const valid = expected.length > 0 && expected.length === received.length && timingSafeEqual(expected, received);
+  if (!valid) return response.status(403).json({ message: 'Credenziali pubblicazione non valide.' });
+  next();
+};
+const superAdminOnly = (request, response, next) => {
+  if (request.user.role !== 'super_admin') return response.status(403).json({ message: 'Richiesto accesso super amministratore.' });
   next();
 };
 
@@ -244,6 +312,549 @@ app.post('/api/auth/login', async (request, response) => {
 });
 
 app.get('/api/auth/me', authenticate, (request, response) => response.json({ user: publicUser(request.user) }));
+app.get('/api/health', async (_request, response) => {
+  try {
+    await pool.query('select 1');
+    response.json({
+      status: 'ok',
+      environment: config.appEnvironment,
+      timestamp: new Date().toISOString(),
+    });
+  } catch {
+    response.status(503).json({ status: 'unavailable' });
+  }
+});
+app.get('/api/devops/maintenance', authenticate, async (_request, response) => {
+  try {
+    response.json({ maintenance: await getActiveMaintenance(), capturedAt: new Date().toISOString() });
+  } catch {
+    response.status(503).json({ message: 'Stato manutenzione temporaneamente non disponibile.' });
+  }
+});
+app.get('/api/sync/status', authenticate, devOpsReadOnly, async (_request, response) => {
+  try {
+    response.json(await getSynchronizationStatus());
+  } catch (error) {
+    console.error('Stato sincronizzazione non disponibile.', error.message);
+    response.status(503).json({ message: 'Stato sincronizzazione non disponibile.' });
+  }
+});
+app.post('/api/sync/backup', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    const result = await runVerifiedBackup(request.user);
+    response.status(201).json({
+      backup: result.backup,
+      restoreTest: result.restoreTest,
+      message: 'Backup creato, verificato e provato con ripristino temporaneo.',
+    });
+  } catch (error) {
+    if (error instanceof SynchronizationError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Backup sincronizzazione non riuscito.', error.message);
+    return response.status(500).json({ message: error.message || 'Backup non riuscito.' });
+  }
+});
+app.post('/api/sync/start', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    response.status(202).json({
+      job: await startSynchronization(request.user, request.body.kind, request.body.direction),
+    });
+  } catch (error) {
+    if (error instanceof SynchronizationError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Avvio sincronizzazione non riuscito.', error.message);
+    return response.status(500).json({ message: 'Avvio sincronizzazione non riuscito.' });
+  }
+});
+app.get('/api/sync/:id', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    const [job, events] = await Promise.all([
+      getSynchronizationJob(request.params.id),
+      getSynchronizationEvents(request.params.id),
+    ]);
+    response.json({ job, events });
+  } catch (error) {
+    if (error instanceof SynchronizationError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    return response.status(500).json({ message: 'Stato sincronizzazione non disponibile.' });
+  }
+});
+app.post('/api/admin/update', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    if (request.body?.confirmation !== 'AGGIORNA APPLICAZIONE') {
+      return response.status(422).json({
+        code: 'APPLICATION_UPDATE_CONFIRMATION_INVALID',
+        message: 'Conferma aggiornamento non valida.',
+      });
+    }
+    response.status(202).json({ job: await startApplicationUpdate(request.user) });
+  } catch (error) {
+    if (error instanceof ApplicationUpdateError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Avvio aggiornamento applicazione non riuscito.', error.message);
+    return response.status(500).json({ message: 'Avvio aggiornamento applicazione non riuscito.' });
+  }
+});
+app.get('/api/admin/update/:id', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    const [job, events] = await Promise.all([
+      getApplicationUpdateJob(request.params.id),
+      getApplicationUpdateEvents(request.params.id),
+    ]);
+    response.json({ job, events, capturedAt: new Date().toISOString() });
+  } catch (error) {
+    if (error instanceof ApplicationUpdateError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    return response.status(500).json({ message: 'Stato aggiornamento applicazione non disponibile.' });
+  }
+});
+app.post('/api/devops/maintenance/activate', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    response.status(201).json({ maintenance: await activateMaintenance(request.user, request.body) });
+  } catch (error) {
+    if (error instanceof MaintenanceServiceError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Attivazione Maintenance Mode non riuscita.', error.message);
+    return response.status(500).json({ message: 'Attivazione manutenzione non riuscita.' });
+  }
+});
+app.post('/api/devops/maintenance/deactivate', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    response.json({ maintenance: await deactivateMaintenance(request.user, request.body) });
+  } catch (error) {
+    if (error instanceof MaintenanceServiceError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Disattivazione Maintenance Mode non riuscita.', error.message);
+    return response.status(500).json({ message: 'Disattivazione manutenzione non riuscita.' });
+  }
+});
+app.get('/api/devops/risks', authenticate, devOpsReadOnly, (_request, response) => {
+  response.json({ ...getRiskCatalog(), capturedAt: new Date().toISOString() });
+});
+app.get('/api/devops/status', authenticate, devOpsReadOnly, async (_request, response) => {
+  try {
+    const [application, services] = await Promise.all([getBuildInformation(), getNormalizedServices()]);
+    response.json({ application, services, capturedAt: new Date().toISOString() });
+  } catch {
+    response.status(503).json({ message: 'Stato sistema temporaneamente non disponibile.' });
+  }
+});
+app.post('/api/devops/publish/preview', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    response.json({ preview: await previewLocalPublish(request.user) });
+  } catch (error) {
+    if (error instanceof LocalPublishError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Preview pubblicazione Mac non riuscita.', error.message);
+    return response.status(500).json({ message: 'Anteprima pubblicazione non riuscita.' });
+  }
+});
+app.post('/api/devops/publish', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    response.status(202).json(await publishLocalSoftware(
+      request.user,
+      request.body.previewId,
+      request.body.confirmation,
+    ));
+  } catch (error) {
+    if (error instanceof LocalPublishError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Pubblicazione Mac non riuscita.', error.message);
+    return response.status(500).json({ message: 'Pubblicazione software non riuscita.' });
+  }
+});
+app.post('/api/devops/upload-ticket', uploadPublisherOnly, async (request, response) => {
+  try {
+    response.status(201).json(await requestPackageUploadTicket({
+      manifest: request.body.manifest,
+      checksumSha256: request.body.checksumSha256,
+      sizeBytes: request.body.sizeBytes,
+      publisherId: request.body.publisherId,
+      publisherName: request.body.publisherName,
+    }));
+  } catch (error) {
+    if (error instanceof PackageUploadError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Creazione ticket upload non riuscita.', error.message);
+    return response.status(500).json({ message: 'Ticket upload non riuscito.' });
+  }
+});
+app.post(
+  '/api/devops/upload-package',
+  uploadPublisherOnly,
+  express.raw({ type: 'application/zip', limit: config.publishMaxCompressedBytes }),
+  async (request, response) => {
+    try {
+      response.status(200).json(await receiveAndDeployPackage(
+        String(request.headers['x-devops-upload-token'] || ''),
+        request.body,
+      ));
+    } catch (error) {
+      if (error instanceof PackageUploadError) {
+        return response.status(error.statusCode).json({ message: error.message, code: error.code });
+      }
+      console.error('Deploy upload package non riuscito.', error.message);
+      return response.status(500).json({ message: 'Deploy package non riuscito.' });
+    }
+  },
+);
+app.post('/api/devops/sync/software-export', uploadPublisherOnly, async (request, response) => {
+  let prepared = null;
+  try {
+    const user = await getSynchronizationActor(request.body.publisherId, request.body.publisherName);
+    prepared = await prepareSoftwareSynchronizationExport(user);
+    response.set({
+      'Content-Type': 'application/zip',
+      'Content-Disposition': `attachment; filename="gestionale-${prepared.manifest.version}.zip"`,
+      'Content-Length': String(prepared.sizeBytes),
+      'X-Sync-Checksum': prepared.manifest.checksumSha256,
+      'X-Sync-Manifest': Buffer.from(JSON.stringify(prepared.manifest)).toString('base64'),
+      'X-Sync-Backup-Id': prepared.preventive.backup.id,
+      'Cache-Control': 'no-store, max-age=0',
+    });
+    await pipeline(createReadStream(prepared.zipPath), response);
+  } catch (error) {
+    if (!response.headersSent) {
+      if (error instanceof SynchronizationError) {
+        return response.status(error.statusCode).json({ message: error.message, code: error.code });
+      }
+      return response.status(500).json({ message: error.message || 'Esportazione applicazione non riuscita.' });
+    }
+    response.destroy(error);
+  } finally {
+    if (prepared) await rm(prepared.temporaryRoot, { recursive: true, force: true });
+  }
+});
+app.post('/api/devops/sync/archives-export', uploadPublisherOnly, async (request, response) => {
+  try {
+    const user = await getSynchronizationActor(request.body.publisherId, request.body.publisherName);
+    const exported = await prepareArchiveSynchronizationExport(user);
+    response.set({
+      'Content-Type': 'application/gzip',
+      'Content-Disposition': `attachment; filename="${exported.backup.file_name}"`,
+      'Content-Length': String(exported.backup.size_bytes),
+      'X-Sync-Checksum': exported.backup.checksum_sha256,
+      'X-Sync-Backup-Id': exported.backup.id,
+      'Cache-Control': 'no-store, max-age=0',
+    });
+    await pipeline(createReadStream(exported.backup.storage_path), response);
+  } catch (error) {
+    if (!response.headersSent) {
+      if (error instanceof SynchronizationError) {
+        return response.status(error.statusCode).json({ message: error.message, code: error.code });
+      }
+      return response.status(500).json({ message: error.message || 'Esportazione archivi non riuscita.' });
+    }
+    response.destroy(error);
+  }
+});
+app.post(
+  '/api/devops/sync/archives-import',
+  uploadPublisherOnly,
+  express.raw({ type: ['application/gzip', 'application/octet-stream'], limit: '2gb' }),
+  async (request, response) => {
+    try {
+      let publisherName = String(request.headers['x-sync-publisher-name'] || '');
+      try { publisherName = decodeURIComponent(publisherName); } catch {}
+      const user = await getSynchronizationActor(
+        request.headers['x-sync-publisher-id'],
+        publisherName,
+      );
+      response.json(await restoreIncomingSynchronizationArchive({
+        body: request.body,
+        checksumSha256: request.headers['x-sync-checksum-sha256'],
+        fileName: request.headers['x-sync-file-name'],
+        user,
+      }));
+    } catch (error) {
+      if (error instanceof SynchronizationError) {
+        return response.status(error.statusCode).json({ message: error.message, code: error.code });
+      }
+      console.error('Importazione archivi sincronizzazione non riuscita.', error.message);
+      return response.status(500).json({ message: error.message || 'Importazione archivi non riuscita.' });
+    }
+  },
+);
+app.get('/api/devops/releases/current', authenticate, devOpsReadOnly, async (_request, response) => {
+  try {
+    response.json({ release: await getCurrentRelease(), capturedAt: new Date().toISOString() });
+  } catch (error) {
+    console.error('Versione corrente DevOps non disponibile.', error.message);
+    response.status(503).json({ message: 'Versione corrente temporaneamente non disponibile.' });
+  }
+});
+app.get('/api/devops/releases', authenticate, devOpsReadOnly, async (_request, response) => {
+  try {
+    response.json({ releases: await listReleases(), capturedAt: new Date().toISOString() });
+  } catch (error) {
+    console.error('Inventario versioni DevOps non disponibile.', error.message);
+    response.status(503).json({ message: 'Inventario versioni temporaneamente non disponibile.' });
+  }
+});
+app.post('/api/devops/releases/refresh', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    response.json(await refreshReleases(request.user));
+  } catch (error) {
+    if (error instanceof VersioningError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Refresh versioni DevOps non riuscito.', error.message);
+    return response.status(500).json({ message: 'Aggiornamento inventario versioni non riuscito.' });
+  }
+});
+app.post('/api/devops/deploys/preview', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    const job = await previewDeploy(request.user, request.body.releaseId, request.body.maintenance === true);
+    response.status(201).json({ job });
+  } catch (error) {
+    if (error instanceof DeployServiceError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Preview deploy DevOps non riuscita.', error.message);
+    return response.status(500).json({ message: 'Anteprima deploy non riuscita.' });
+  }
+});
+app.post('/api/devops/deploys/:jobId', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    response.status(202).json(await executeDeploy(request.params.jobId, request.user, request.body));
+  } catch (error) {
+    if (error instanceof DeployServiceError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Avvio deploy DevOps non riuscito.', error.message);
+    return response.status(500).json({ message: 'Avvio deploy non riuscito.' });
+  }
+});
+app.post('/api/devops/rollbacks/preview', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    response.status(201).json({ job: await previewRollback(request.user, request.body.releaseId) });
+  } catch (error) {
+    if (error instanceof RollbackServiceError || error instanceof DeployServiceError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Preview rollback DevOps non riuscita.', error.message);
+    return response.status(500).json({ message: 'Anteprima rollback non riuscita.' });
+  }
+});
+app.post('/api/devops/rollbacks/challenge', authenticate, devOpsReadOnly, superAdminOnly, async (request, response) => {
+  try {
+    response.status(201).json({ challenge: await createRollbackChallenge(request.user, request.body.releaseId, request.body.password) });
+  } catch (error) {
+    if (error instanceof RollbackServiceError) return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    console.error('Challenge rollback DevOps non riuscito.', error.message);
+    return response.status(500).json({ message: 'Creazione challenge rollback non riuscita.' });
+  }
+});
+app.post('/api/devops/rollbacks/:jobId', authenticate, devOpsReadOnly, superAdminOnly, async (request, response) => {
+  try {
+    response.status(202).json(await executeRollback(request.user, request.params.jobId, request.body));
+  } catch (error) {
+    if (error instanceof RollbackServiceError || error instanceof DeployServiceError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Avvio rollback DevOps non riuscito.', error.message);
+    return response.status(500).json({ message: 'Avvio rollback non riuscito.' });
+  }
+});
+app.get('/api/devops/restores/eligible-backups', authenticate, devOpsReadOnly, async (_request, response) => {
+  try {
+    response.json({ backups: await listEligibleRestoreBackups(), capturedAt: new Date().toISOString() });
+  } catch {
+    response.status(503).json({ message: 'Inventario backup ripristinabili non disponibile.' });
+  }
+});
+app.post('/api/devops/restores/preview', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    response.status(201).json({ job: await previewDatabaseRestore(request.user, request.body.backupId) });
+  } catch (error) {
+    if (error instanceof DatabaseRestoreError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Preview restore archivi non riuscita.', error.message);
+    return response.status(500).json({ message: 'Anteprima restore archivi non riuscita.' });
+  }
+});
+app.post('/api/devops/restores/challenge', authenticate, devOpsReadOnly, superAdminOnly, async (request, response) => {
+  try {
+    response.status(201).json({ challenge: await createDatabaseRestoreChallenge(request.user, request.body.jobId, request.body.password) });
+  } catch (error) {
+    if (error instanceof DatabaseRestoreError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Challenge restore archivi non riuscito.', error.message);
+    return response.status(500).json({ message: 'Creazione challenge restore non riuscita.' });
+  }
+});
+app.post('/api/devops/restores/:jobId', authenticate, devOpsReadOnly, superAdminOnly, async (request, response) => {
+  try {
+    response.status(202).json(await executeDatabaseRestore(request.user, request.params.jobId, request.body));
+  } catch (error) {
+    if (error instanceof DatabaseRestoreError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Avvio restore archivi non riuscito.', error.message);
+    return response.status(500).json({ message: 'Avvio restore archivi non riuscito.' });
+  }
+});
+app.get('/api/devops/jobs', authenticate, devOpsReadOnly, async (_request, response) => {
+  try {
+    response.json({ jobs: await listDeployJobs(), capturedAt: new Date().toISOString() });
+  } catch {
+    response.status(503).json({ message: 'Elenco job DevOps non disponibile.' });
+  }
+});
+app.get('/api/devops/jobs/:id', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    response.json({ job: await getDeployJob(request.params.id) });
+  } catch (error) {
+    if (error instanceof DeployServiceError) return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    return response.status(500).json({ message: 'Stato job DevOps non disponibile.' });
+  }
+});
+app.get('/api/devops/jobs/:id/events', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    response.json({ events: await getDeployJobEvents(request.params.id), capturedAt: new Date().toISOString() });
+  } catch (error) {
+    if (error instanceof DeployServiceError) return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    return response.status(500).json({ message: 'Log job DevOps non disponibile.' });
+  }
+});
+app.get('/api/devops/monitor', authenticate, devOpsReadOnly, async (_request, response) => {
+  try {
+    const resources = await getNormalizedResources();
+    const services = await getNormalizedServices();
+    response.json({ ...resources, services, capturedAt: new Date().toISOString() });
+  } catch {
+    response.status(503).json({ message: 'Monitor sistema temporaneamente non disponibile.' });
+  }
+});
+app.get('/api/devops/inventory', authenticate, devOpsReadOnly, async (_request, response) => {
+  try {
+    const inventory = await getNormalizedInventory(config);
+    response.json({ ...inventory, capturedAt: new Date().toISOString() });
+  } catch {
+    response.status(503).json({ message: 'Inventario DevOps temporaneamente non disponibile.' });
+  }
+});
+app.get('/api/devops/backups', authenticate, devOpsReadOnly, async (_request, response) => {
+  try {
+    const [backups, schedule] = await Promise.all([listBackups(), getBackupScheduleStatus()]);
+    response.json({ backups, schedule, capturedAt: new Date().toISOString() });
+  } catch (error) {
+    console.error('Impossibile leggere inventario backup DevOps.', error.message);
+    response.status(503).json({ message: 'Inventario backup temporaneamente non disponibile.' });
+  }
+});
+app.post('/api/devops/backups/:id/download-ticket', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    const ticket = await createDownloadTicket(request.params.id, request.user, request.body, {
+      ip: request.ip,
+      userAgent: request.headers['user-agent'],
+    });
+    response.status(201).json({ ticket });
+  } catch (error) {
+    if (error instanceof BackupDownloadError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Creazione ticket download non riuscita.', error.message);
+    return response.status(500).json({ message: 'Creazione ticket download non riuscita.' });
+  }
+});
+app.get('/api/devops/backup-downloads/:token', async (request, response) => {
+  let download = null;
+  const startedAt = Date.now();
+  try {
+    download = await consumeDownloadToken(request.params.token);
+    response.set({
+      'Content-Type': 'application/gzip',
+      'Content-Disposition': `attachment; filename="${download.downloadName}"`,
+      'Content-Length': String(download.sizeBytes),
+      'Cache-Control': 'no-store, max-age=0',
+      'Pragma': 'no-cache',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    await pipeline(createReadStream(download.storagePath), response);
+    await completeDownload(download, startedAt);
+  } catch (error) {
+    if (error.download) await failDownload(error.download, error.message).catch(() => {});
+    else if (download) await failDownload(download).catch(() => {});
+    if (!response.headersSent) {
+      if (error instanceof BackupDownloadError) {
+        return response.status(error.statusCode).json({ message: error.message, code: error.code });
+      }
+      return response.status(500).json({ message: 'Download backup non riuscito.' });
+    }
+    response.destroy(error);
+  }
+});
+app.post('/api/devops/backups', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    const backup = await createManualBackup(request.user);
+    response.status(201).json({ backup });
+  } catch (error) {
+    if (error instanceof BackupServiceError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Creazione backup DevOps non riuscita.', error.message);
+    return response.status(500).json({ message: 'Creazione backup non riuscita.' });
+  }
+});
+app.post('/api/devops/backups/:id/verify', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    response.json({ backup: await verifyBackup(request.params.id, request.user) });
+  } catch (error) {
+    if (error instanceof BackupServiceError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Verifica integrità backup DevOps non riuscita.', error.message);
+    return response.status(500).json({ message: 'Verifica integrità non riuscita.' });
+  }
+});
+app.post('/api/devops/backups/:id/test-restore', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    const test = await startRestoreTest(request.params.id, request.user);
+    response.status(201).json({ test });
+  } catch (error) {
+    if (error instanceof RestoreTestServiceError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Test Restore DevOps non riuscito.', error.message);
+    return response.status(500).json({ message: 'Test Restore non riuscito.' });
+  }
+});
+app.get('/api/devops/backups/:id/restore-tests', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    response.json({ tests: await listRestoreTests(request.params.id), capturedAt: new Date().toISOString() });
+  } catch (error) {
+    if (error instanceof RestoreTestServiceError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Inventario Test Restore non disponibile.', error.message);
+    return response.status(503).json({ message: 'Inventario Test Restore non disponibile.' });
+  }
+});
+app.get('/api/devops/restore-tests/:id', authenticate, devOpsReadOnly, async (request, response) => {
+  try {
+    response.json({ test: await getRestoreTest(request.params.id) });
+  } catch (error) {
+    if (error instanceof RestoreTestServiceError) {
+      return response.status(error.statusCode).json({ message: error.message, code: error.code });
+    }
+    console.error('Stato Test Restore non disponibile.', error.message);
+    return response.status(503).json({ message: 'Stato Test Restore non disponibile.' });
+  }
+});
 const b2bClientResponse = (row) => ({
   id: row.id,
   businessName: row.business_name,
@@ -2926,5 +3537,29 @@ app.get(/^(?!\/api(?:\/|$)).*/, (_request, response) => {
 
 await ensureAdmin();
 await restoreSatelliteTransferLinks();
+await cleanupOrphanedRestoreTests();
+await recoverInterruptedDeployJobs();
+await recoverInterruptedDatabaseRestoreJobs();
+await initializeBackupScheduler();
 
-app.listen(config.port, '0.0.0.0', () => console.log(`Gestionale API attiva su http://0.0.0.0:${config.port}`));
+const httpServer = app.listen(config.port, '0.0.0.0', () => console.log(`Gestionale API attiva su http://0.0.0.0:${config.port}`));
+let shuttingDown = false;
+const shutdown = (signal) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  stopBackupScheduler();
+  cleanupLocalPublishPreviews().catch(() => {});
+  const forcedClose = setTimeout(() => {
+    httpServer.closeAllConnections?.();
+  }, 2000);
+  forcedClose.unref();
+  httpServer.closeIdleConnections?.();
+  httpServer.close(() => {
+    clearTimeout(forcedClose);
+    pool.end().finally(() => process.exit(0));
+  });
+  setTimeout(() => process.exit(0), 10000).unref();
+  console.log(`Arresto API avviato (${signal}).`);
+};
+process.once('SIGTERM', shutdown);
+process.once('SIGINT', shutdown);

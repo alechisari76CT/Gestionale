@@ -1,0 +1,287 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import os from 'node:os';
+import { spawn } from 'node:child_process';
+import { config } from '../config.js';
+import { pool } from '../db.js';
+import { previewLocalPublish, publishLocalSoftware } from './localPublishService.js';
+import { createIncomingArchiveBackup, addSynchronizationEvent, runVerifiedBackup } from './synchronizationService.js';
+import { receiveAndDeployPackage, requestPackageUploadTicket } from './packageUploadService.js';
+import { createProductionAdapter } from './deployAdapter.js';
+import { runDatabaseRestoreJob } from './databaseRestoreService.js';
+import { writeDevOpsAudit } from './backupService.js';
+
+const jobId = String(process.argv[2] || '');
+const timeoutMs = 20 * 60 * 1000;
+
+const remoteRequest = (remotePath, { method = 'POST', body = null, headers = {}, binary = true } = {}) => new Promise((resolve, reject) => {
+  if (!config.productionDevOpsUrl || !config.publishUploadSecret) {
+    reject(new Error('Sincronizzazione online non configurata.'));
+    return;
+  }
+  const target = new URL(`${config.productionDevOpsUrl.replace(/\/$/, '')}${remotePath}`);
+  const transport = target.protocol === 'https:' ? https : http;
+  const payload = body == null ? null : Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
+  const request = transport.request({
+    hostname: target.hostname,
+    port: target.port,
+    path: `${target.pathname}${target.search}`,
+    method,
+    headers: {
+      'X-DevOps-Upload-Secret': config.publishUploadSecret,
+      ...(payload && !Buffer.isBuffer(body) ? { 'Content-Type': 'application/json' } : {}),
+      ...(payload ? { 'Content-Length': String(payload.length) } : {}),
+      ...headers,
+    },
+    timeout: timeoutMs,
+  }, (response) => {
+    const chunks = [];
+    response.on('data', (chunk) => chunks.push(chunk));
+    response.on('end', () => {
+      const data = Buffer.concat(chunks);
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        let message = 'Richiesta online non riuscita.';
+        try { message = JSON.parse(data.toString('utf8')).message || message; } catch {}
+        const error = new Error(message);
+        error.code = 'SYNC_REMOTE_FAILED';
+        reject(error);
+        return;
+      }
+      resolve(binary ? { buffer: data, headers: response.headers, status: response.statusCode } : JSON.parse(data.toString('utf8') || '{}'));
+    });
+  });
+  request.once('error', reject);
+  if (payload) request.end(payload);
+  else request.end();
+});
+
+const checksum = (buffer) => createHash('sha256').update(buffer).digest('hex');
+
+const storeResult = async (job, status, details = {}) => {
+  await pool.query(
+    `update devops_jobs
+     set status=$2::varchar,progress_percent=$3,current_step=$4,result=$5::jsonb,
+         error_code=$6,error_message=$7,completed_at=now(),updated_at=now()
+     where id=$1`,
+    [
+      job.id,
+      status,
+      details.progressPercent ?? 100,
+      details.currentStep || (status === 'succeeded' ? 'completed' : 'failed'),
+      JSON.stringify(details.result || {}),
+      details.errorCode || null,
+      details.errorMessage || null,
+    ],
+  );
+};
+
+const activateIncomingArchive = async ({ body, checksumSha256, user }) => {
+  const imported = await createIncomingArchiveBackup({ body, checksumSha256, user });
+  const { rows: [admin] } = await pool.query(
+    "select id,username,display_name,role from users where active and role in ('admin','super_admin') order by id limit 1",
+  );
+  const actor = admin || user;
+  const correlationId = randomUUID();
+  const { rows: [restoreJob] } = await pool.query(
+    `insert into devops_jobs
+      (type,environment,status,risk_level,user_id,correlation_id,preview,current_step,started_at)
+     values ('restore_database',$1,'running','critical',$2,$3,$4,'restore.started',now())
+     returning *`,
+    [
+      config.appEnvironment,
+      actor.id,
+      correlationId,
+      {
+        operation: 'restore_database',
+        backup: { id: imported.backup.id },
+        maintenanceRequested: true,
+        source: 'synchronization',
+      },
+    ],
+  );
+  await runDatabaseRestoreJob(restoreJob.id, actor);
+  const { rows: [final] } = await pool.query('select * from devops_jobs where id=$1', [restoreJob.id]);
+  if (!['succeeded'].includes(final?.status)) {
+    const error = new Error(final?.error_message || 'Ripristino archivi non completato.');
+    error.code = final?.error_code || 'SYNC_ARCHIVE_RESTORE_FAILED';
+    throw error;
+  }
+  return { backupId: imported.backup.id, restoreJobId: restoreJob.id, result: final.result || {} };
+}
+
+const ensureSynchronizationJobAfterRestore = async (originalJob) => {
+  const { rows: [existing] } = await pool.query('select id from devops_jobs where id=$1', [originalJob.id]);
+  if (existing) return;
+  await pool.query(
+    `insert into devops_jobs
+      (id,type,environment,status,risk_level,progress_percent,current_step,user_id,correlation_id,
+       preview,result,error_code,error_message,started_at,completed_at,created_at,updated_at)
+     values ($1,$2,$3,'running',$4,$5,$6,null,$7,$8,$9,null,null,$10,null,$11,now())`,
+    [
+      originalJob.id,
+      originalJob.type,
+      originalJob.environment,
+      originalJob.risk_level,
+      originalJob.progress_percent,
+      originalJob.current_step,
+      originalJob.correlation_id,
+      originalJob.preview,
+      originalJob.result,
+      originalJob.started_at,
+      originalJob.created_at,
+    ],
+  );
+};
+
+const restartLocalBackend = async () => {
+  if (config.appEnvironment === 'production') return;
+  const parentPid = Number(process.env.GESTIONALE_SYNC_PARENT_PID || 0);
+  const entry = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'server.js');
+  setTimeout(() => {
+    const child = spawn(process.execPath, [entry], {
+      cwd: process.cwd(),
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: process.env,
+    });
+    child.unref();
+  }, 2500);
+  if (parentPid > 0) {
+    setTimeout(() => {
+      try { process.kill(parentPid, 'SIGTERM'); } catch {}
+    }, 1000);
+  }
+};
+
+const run = async () => {
+  const { rows: [row] } = await pool.query(
+    `select j.*,u.id as actor_id,u.username,u.display_name,u.role
+     from devops_jobs j
+     join users u on u.id=j.user_id
+     where j.id=$1 and j.type like 'sync_%' and j.status='queued'`,
+    [jobId],
+  );
+  if (!row) throw new Error('Sincronizzazione non disponibile.');
+  const user = {
+    id: row.actor_id,
+    username: row.username,
+    display_name: row.display_name,
+    role: row.role,
+  };
+  await pool.query(
+    "update devops_jobs set status='running',started_at=now(),updated_at=now() where id=$1",
+    [jobId],
+  );
+  const operation = String(row.type).replace(/^sync_/, '');
+  let result = {};
+
+  try {
+    const preventive = await runVerifiedBackup(user);
+    await addSynchronizationEvent(jobId, 'backup', 'success', 'Backup automatico creato e verificato con ripristino di prova.', 15);
+
+    if (operation === 'application_pc_to_server') {
+      await addSynchronizationEvent(jobId, 'application_prepare', 'info', 'Preparazione versione presente sul PC.', 25);
+      const preview = await previewLocalPublish(user);
+      await addSynchronizationEvent(jobId, 'application_upload', 'info', 'Pubblicazione della versione preparata.', 55);
+      const deployed = await publishLocalSoftware(user, preview.previewId, 'PUBBLICA SOFTWARE');
+      result = { preventiveBackupId: preventive.backup.id, version: deployed.version, localVersion: preview.localVersion };
+    } else if (operation === 'application_server_to_pc') {
+      await addSynchronizationEvent(jobId, 'application_download', 'info', 'Preparazione della versione online.', 30);
+      const response = await remoteRequest('/api/devops/sync/software-export', {
+        body: { publisherId: user.id, publisherName: user.display_name || user.username },
+      });
+      const remoteManifest = JSON.parse(Buffer.from(String(response.headers['x-sync-manifest'] || ''), 'base64').toString('utf8'));
+      const remoteChecksum = String(response.headers['x-sync-checksum'] || '');
+      if (checksum(response.buffer) !== remoteChecksum) throw new Error('Il checksum della versione online non è coerente.');
+      const ticket = await requestPackageUploadTicket({
+        manifest: remoteManifest,
+        checksumSha256: remoteChecksum,
+        sizeBytes: response.buffer.length,
+        publisherId: user.id,
+        publisherName: user.display_name || user.username,
+      });
+      await addSynchronizationEvent(jobId, 'application_install', 'info', 'Aggiornamento della copia locale.', 65);
+      const deployed = await receiveAndDeployPackage(ticket.token, response.buffer, {
+        preventiveBackup: async () => preventive.backup,
+        adapterFactory: (archivePath) => createProductionAdapter({
+          uploadedArchivePath: archivePath,
+          skipPm2: true,
+        }),
+      });
+      result = { preventiveBackupId: preventive.backup.id, version: deployed.version, restartRequired: true };
+      await restartLocalBackend();
+    } else if (operation === 'archives_pc_to_server') {
+      const { rows: [backupRow] } = await pool.query('select storage_path,file_name,checksum_sha256 from devops_backups where id=$1', [preventive.backup.id]);
+      const chunks = [];
+      for await (const chunk of createReadStream(backupRow.storage_path)) chunks.push(chunk);
+      const archive = Buffer.concat(chunks);
+      await addSynchronizationEvent(jobId, 'archive_upload', 'info', 'Trasferimento e validazione degli archivi presenti sul PC.', 40);
+      const response = await remoteRequest('/api/devops/sync/archives-import', {
+        body: archive,
+        headers: {
+          'Content-Type': 'application/gzip',
+          'X-Sync-Checksum-Sha256': backupRow.checksum_sha256,
+          'X-Sync-File-Name': backupRow.file_name,
+          'X-Sync-Publisher-Id': user.id,
+          'X-Sync-Publisher-Name': encodeURIComponent(user.display_name || user.username),
+        },
+        binary: false,
+      });
+      result = { preventiveBackupId: preventive.backup.id, ...response };
+    } else if (operation === 'archives_server_to_pc') {
+      await addSynchronizationEvent(jobId, 'archive_download', 'info', 'Preparazione e download degli archivi online.', 35);
+      const response = await remoteRequest('/api/devops/sync/archives-export', {
+        body: { publisherId: user.id, publisherName: user.display_name || user.username },
+      });
+      const remoteChecksum = String(response.headers['x-sync-checksum'] || '');
+      if (checksum(response.buffer) !== remoteChecksum) throw new Error('Il checksum degli archivi online non è coerente.');
+      await addSynchronizationEvent(jobId, 'archive_restore', 'info', 'Importazione controllata degli archivi sul PC.', 65);
+      const restored = await activateIncomingArchive({ body: response.buffer, checksumSha256: remoteChecksum, user });
+      await ensureSynchronizationJobAfterRestore(row);
+      result = { preventiveBackupId: preventive.backup.id, ...restored };
+    } else {
+      throw new Error('Operazione di sincronizzazione non supportata.');
+    }
+
+    await addSynchronizationEvent(jobId, 'completed', 'success', 'Sincronizzazione completata e verificata.', 100);
+    await storeResult(row, 'succeeded', { result });
+    await writeDevOpsAudit({
+      correlationId: row.correlation_id,
+      operation: 'synchronization.succeeded',
+      userId: operation === 'archives_server_to_pc' ? null : user.id,
+      status: 'success',
+      message: 'Sincronizzazione completata.',
+      riskOperation: operation.startsWith('application') ? 'deploy.publish' : 'database.restore',
+      metadata: { jobId, operation, result },
+    });
+  } catch (error) {
+    await addSynchronizationEvent(jobId, 'failed', 'error', error.message || 'Sincronizzazione fallita.', 100).catch(() => {});
+    await storeResult(row, 'failed', {
+      errorCode: error.code || 'SYNC_FAILED',
+      errorMessage: error.message || 'Sincronizzazione fallita.',
+    }).catch(() => {});
+    await writeDevOpsAudit({
+      correlationId: row.correlation_id,
+      operation: 'synchronization.failed',
+      userId: operation === 'archives_server_to_pc' ? null : user.id,
+      status: 'error',
+      message: error.message || 'Sincronizzazione fallita.',
+      riskOperation: operation.startsWith('application') ? 'deploy.publish' : 'database.restore',
+      metadata: { jobId, operation, code: error.code || 'SYNC_FAILED' },
+    }).catch(() => {});
+  } finally {
+    await pool.end().catch(() => {});
+  }
+};
+
+run().catch(async (error) => {
+  console.error('Worker sincronizzazione non avviato.', error.message);
+  await pool.end().catch(() => {});
+});
+

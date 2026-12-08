@@ -2,4 +2,9 @@ node_modules
 node_modules
 dist/
 uploads/
+backups/
 .env
+
+.local/
+.env
+dist/

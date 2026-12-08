@@ -79,6 +79,302 @@ export async function initializeDatabase() {
       created_at timestamptz not null default now(),
       updated_at timestamptz not null default now()
     );
+    create table if not exists devops_backups (
+      id uuid primary key default gen_random_uuid(),
+      file_name text not null unique,
+      storage_path text not null unique,
+      environment varchar(40) not null,
+      database_name text not null,
+      backup_type varchar(24) not null default 'manual'
+        check (backup_type in ('manual','scheduled','pre_deploy','pre_restore','pre_rollback')),
+      format varchar(24) not null default 'pg-custom'
+        check (format in ('pg-custom')),
+      compression varchar(24) not null default 'gzip'
+        check (compression in ('gzip')),
+      size_bytes bigint,
+      checksum_sha256 varchar(64),
+      integrity_status varchar(24) not null default 'checking'
+        check (integrity_status in ('checking','valid','invalid','missing','error')),
+      integrity_checked_at timestamptz,
+      is_protected boolean not null default false,
+      restore_test_status varchar(24) not null default 'not_tested'
+        check (restore_test_status in ('not_tested','running','passed','failed','expired')),
+      restore_tested_at timestamptz,
+      restore_confidence varchar(24)
+        check (restore_confidence in ('pass','pass_with_warning','failed')),
+      status varchar(24) not null default 'running'
+        check (status in ('running','completed','failed')),
+      error_message text,
+      created_by uuid references users(id) on delete set null,
+      created_at timestamptz not null default now(),
+      completed_at timestamptz
+    );
+    alter table devops_backups add column if not exists backup_type varchar(24) not null default 'manual';
+    alter table devops_backups add column if not exists is_protected boolean not null default false;
+    alter table devops_backups add column if not exists restore_test_status varchar(24) not null default 'not_tested';
+    alter table devops_backups add column if not exists restore_tested_at timestamptz;
+    alter table devops_backups add column if not exists restore_confidence varchar(24);
+    create index if not exists devops_backups_created_idx on devops_backups(created_at desc);
+    create table if not exists devops_backup_schedules (
+      id smallint primary key default 1 check (id = 1),
+      environment varchar(40) not null,
+      enabled boolean not null default true,
+      timezone varchar(80) not null default 'Europe/Rome',
+      schedule_time varchar(5) not null default '02:00',
+      daily_retention integer not null default 7 check (daily_retention >= 0),
+      weekly_retention integer not null default 4 check (weekly_retention >= 0),
+      monthly_retention integer not null default 6 check (monthly_retention >= 0),
+      next_run_at timestamptz,
+      last_attempt_at timestamptz,
+      last_success_at timestamptz,
+      last_status varchar(24) check (last_status in ('running','success','error','skipped')),
+      last_error text,
+      last_run_backup_id uuid references devops_backups(id) on delete set null,
+      last_attempt_date date,
+      updated_at timestamptz not null default now()
+    );
+    create table if not exists devops_operation_logs (
+      id uuid primary key default gen_random_uuid(),
+      operation varchar(48) not null,
+      backup_id uuid references devops_backups(id) on delete set null,
+      user_id uuid references users(id) on delete set null,
+      status varchar(24) not null check (status in ('started','success','error')),
+      message text not null,
+      risk_level varchar(16) check (risk_level in ('safe','caution','dangerous','critical')),
+      risk_description text,
+      metadata jsonb not null default '{}'::jsonb,
+      correlation_id uuid not null,
+      started_at timestamptz not null default now(),
+      completed_at timestamptz
+    );
+    create index if not exists devops_operation_logs_created_idx
+      on devops_operation_logs(started_at desc);
+    create table if not exists devops_maintenance (
+      id uuid primary key default gen_random_uuid(),
+      environment varchar(40) not null,
+      active boolean not null default true,
+      reason text not null,
+      operation_type varchar(80),
+      operation_id uuid,
+      activated_by uuid not null references users(id),
+      activated_at timestamptz not null default now(),
+      expires_at timestamptz,
+      deactivated_by uuid references users(id),
+      deactivated_at timestamptz,
+      correlation_id uuid not null default gen_random_uuid(),
+      created_at timestamptz not null default now(),
+      updated_at timestamptz not null default now(),
+      check (not active or deactivated_at is null),
+      check (active or deactivated_at is not null)
+    );
+    create unique index if not exists devops_maintenance_single_active_idx
+      on devops_maintenance(environment) where active;
+    create index if not exists devops_maintenance_environment_history_idx
+      on devops_maintenance(environment,activated_at desc);
+    create table if not exists devops_restore_tests (
+      id uuid primary key default gen_random_uuid(),
+      backup_id uuid not null references devops_backups(id) on delete cascade,
+      environment varchar(40) not null,
+      temporary_database_name varchar(80) not null unique,
+      status varchar(24) not null default 'pending'
+        check (status in ('pending','running','passed','failed')),
+      risk_level varchar(16) not null default 'safe'
+        check (risk_level in ('safe','caution','dangerous','critical')),
+      checks jsonb not null default '[]'::jsonb,
+      tables_count integer,
+      database_size_bytes bigint,
+      confidence varchar(24)
+        check (confidence in ('pass','pass_with_warning','failed')),
+      message text,
+      started_by uuid references users(id) on delete set null,
+      started_at timestamptz,
+      completed_at timestamptz,
+      cleanup_started_at timestamptz,
+      cleanup_completed_at timestamptz,
+      cleanup_completed boolean not null default false,
+      duration_ms bigint,
+      correlation_id uuid not null default gen_random_uuid(),
+      created_at timestamptz not null default now()
+    );
+    create index if not exists devops_restore_tests_backup_created_idx
+      on devops_restore_tests(backup_id,created_at desc);
+    create table if not exists devops_backup_downloads (
+      id uuid primary key default gen_random_uuid(),
+      backup_id uuid not null references devops_backups(id) on delete cascade,
+      user_id uuid not null references users(id) on delete cascade,
+      environment varchar(40) not null,
+      reason varchar(40) not null check (reason in ('local_migration','technical_verification','external_backup','technical_support','other')),
+      token_hash char(64) not null unique,
+      expires_at timestamptz not null,
+      requested_at timestamptz not null default now(),
+      used_at timestamptz,
+      completed_at timestamptz,
+      failed_at timestamptz,
+      status varchar(24) not null default 'requested'
+        check (status in ('requested','used','completed','failed','expired')),
+      size_bytes bigint not null,
+      checksum_sha256 varchar(64) not null,
+      ip_address inet,
+      user_agent_hash char(64),
+      correlation_id uuid not null default gen_random_uuid(),
+      check (expires_at > requested_at)
+    );
+    create index if not exists devops_backup_downloads_expiry_idx
+      on devops_backup_downloads(status,expires_at);
+    create index if not exists devops_backup_downloads_user_backup_idx
+      on devops_backup_downloads(user_id,backup_id,requested_at desc);
+    create table if not exists devops_releases (
+      id uuid primary key default gen_random_uuid(),
+      environment varchar(40) not null,
+      version varchar(80),
+      commit_sha varchar(40) not null,
+      short_commit varchar(12) not null,
+      branch varchar(160),
+      tag varchar(160),
+      author_name varchar(240) not null,
+      commit_message text not null,
+      committed_at timestamptz not null,
+      build_date timestamptz,
+      artifact_fingerprint varchar(64),
+      source varchar(24) not null default 'git',
+      is_current boolean not null default false,
+      working_tree_clean boolean,
+      notes text,
+      discovered_by uuid references users(id) on delete set null,
+      discovered_at timestamptz not null default now(),
+      updated_at timestamptz not null default now(),
+      unique(environment,commit_sha)
+    );
+    create unique index if not exists devops_releases_current_environment_idx
+      on devops_releases(environment) where is_current;
+    create index if not exists devops_releases_environment_date_idx
+      on devops_releases(environment,committed_at desc);
+    alter table devops_releases drop constraint if exists devops_releases_source_check;
+    alter table devops_releases
+      add constraint devops_releases_source_check
+      check (source in ('git','deployment','local_upload'));
+    create table if not exists devops_upload_tickets (
+      id uuid primary key default gen_random_uuid(),
+      token_hash char(64) not null unique,
+      publisher_id text,
+      publisher_name text,
+      manifest jsonb not null,
+      expected_checksum char(64) not null,
+      expected_size_bytes bigint not null,
+      environment varchar(40) not null,
+      expires_at timestamptz not null,
+      used_at timestamptz,
+      created_at timestamptz not null default now()
+    );
+    create index if not exists devops_upload_tickets_expiry_idx
+      on devops_upload_tickets(expires_at);
+    alter table users drop constraint if exists users_role_check;
+    alter table users alter column role type varchar(20);
+    alter table users add constraint users_role_check check (role in ('admin','user','super_admin'));
+    create table if not exists devops_jobs (
+      id uuid primary key default gen_random_uuid(),
+      type varchar(40) not null,
+      environment varchar(40) not null,
+      release_id uuid references devops_releases(id),
+      previous_release_id uuid references devops_releases(id),
+      status varchar(24) not null
+        check (status in ('queued','running','succeeded','failed','rolling_back','rolled_back','cancelled')),
+      risk_level varchar(16) not null default 'caution'
+        check (risk_level in ('safe','caution','dangerous','critical')),
+      progress_percent integer not null default 0 check (progress_percent between 0 and 100),
+      current_step varchar(80),
+      user_id uuid references users(id) on delete set null,
+      maintenance_id uuid references devops_maintenance(id) on delete set null,
+      correlation_id uuid not null unique default gen_random_uuid(),
+      preview jsonb not null default '{}'::jsonb,
+      result jsonb not null default '{}'::jsonb,
+      error_code varchar(80),
+      error_message text,
+      started_at timestamptz,
+      completed_at timestamptz,
+      created_at timestamptz not null default now(),
+      updated_at timestamptz not null default now()
+    );
+    create unique index if not exists devops_jobs_active_deploy_environment_idx
+      on devops_jobs(environment,type)
+      where status in ('running','rolling_back');
+    create unique index if not exists devops_jobs_active_software_environment_idx
+      on devops_jobs(environment)
+      where status in ('running','rolling_back');
+    create index if not exists devops_jobs_created_environment_idx
+      on devops_jobs(environment,created_at desc);
+    create table if not exists devops_job_events (
+      id bigserial primary key,
+      job_id uuid not null references devops_jobs(id) on delete cascade,
+      step varchar(80) not null,
+      level varchar(16) not null check (level in ('info','success','warning','error')),
+      message text not null,
+      progress_percent integer not null check (progress_percent between 0 and 100),
+      created_at timestamptz not null default now()
+    );
+    create index if not exists devops_job_events_job_created_idx
+      on devops_job_events(job_id,created_at,id);
+    create table if not exists devops_operation_challenges (
+      id uuid primary key default gen_random_uuid(),
+      user_id uuid not null references users(id) on delete cascade,
+      operation varchar(40) not null,
+      target_type varchar(40) not null default 'release',
+      target_id uuid not null,
+      challenge_hash char(64) not null unique,
+      expires_at timestamptz not null,
+      used_at timestamptz,
+      created_at timestamptz not null default now(),
+      correlation_id uuid not null default gen_random_uuid()
+    );
+    alter table devops_operation_challenges drop constraint if exists devops_operation_challenges_target_id_fkey;
+    alter table devops_operation_challenges drop constraint if exists devops_operation_challenges_operation_check;
+    alter table devops_operation_challenges
+      add constraint devops_operation_challenges_operation_check
+      check (operation in ('rollback_software','restore_database'));
+    create index if not exists devops_operation_challenges_expiry_idx
+      on devops_operation_challenges(operation,expires_at);
+    do $$
+    begin
+      if not exists (select 1 from pg_constraint where conname='devops_jobs_type_check') then
+        alter table devops_jobs
+          add constraint devops_jobs_type_check
+          check (type in (
+            'deploy_software','rollback_software','restore_database','application_update',
+            'sync_application_pc_to_server','sync_application_server_to_pc',
+            'sync_archives_pc_to_server','sync_archives_server_to_pc'
+          ));
+      end if;
+      if exists (
+        select 1 from pg_constraint
+        where conname='devops_jobs_type_check'
+          and pg_get_constraintdef(oid) not like '%sync_archives_server_to_pc%'
+      ) then
+        alter table devops_jobs drop constraint devops_jobs_type_check;
+        alter table devops_jobs
+          add constraint devops_jobs_type_check
+          check (type in (
+            'deploy_software','rollback_software','restore_database','application_update',
+            'sync_application_pc_to_server','sync_application_server_to_pc',
+            'sync_archives_pc_to_server','sync_archives_server_to_pc'
+          ));
+      end if;
+    end $$;
+    alter table devops_backups add column if not exists last_restore_test_id uuid;
+    do $$
+    begin
+      if not exists (
+        select 1 from pg_constraint where conname='devops_backups_last_restore_test_fk'
+      ) then
+        alter table devops_backups
+          add constraint devops_backups_last_restore_test_fk
+          foreign key (last_restore_test_id)
+          references devops_restore_tests(id) on delete set null;
+      end if;
+    end $$;
+    alter table devops_operation_logs
+      add column if not exists risk_level varchar(16)
+        check (risk_level in ('safe','caution','dangerous','critical'));
+    alter table devops_operation_logs add column if not exists risk_description text;
     create table if not exists satellite_cash (
       id uuid primary key default gen_random_uuid(),
       operator_id uuid not null references users(id),

@@ -7,7 +7,7 @@
     "dev": "vite",
     "server": "node server/server.js",
     "server:dev": "node server/start-development.js",
-    "test": "node --test server/catalogOrderRules.test.js",
+    "test": "node --test server/catalogOrderRules.test.js server/devops/*.test.js",
     "build": "vite build",
     "preview": "vite preview"
   },

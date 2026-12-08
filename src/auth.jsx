@@ -16,7 +16,21 @@ const AuthContext = createContext(null);
 export function AuthProvider({ children }) {
   const [session, setSession] = useState(null);
   const [profile, setProfile] = useState(null);
+  const [maintenance, setMaintenance] = useState({ active: false, reason: null });
   const [loading, setLoading] = useState(configuredApi && Boolean(getToken()));
+
+  const refreshMaintenance = async () => {
+    if (!configuredApi || !getToken()) {
+      setMaintenance({ active: false, reason: null });
+      return;
+    }
+    try {
+      const data = await api('/api/devops/maintenance');
+      setMaintenance(data.maintenance || { active: false, reason: null });
+    } catch (error) {
+      console.warn('Stato Maintenance Mode temporaneamente non disponibile.', error.message);
+    }
+  };
 
   const loadProfile = async (userId) => {
     if (!userId) {
@@ -34,7 +48,8 @@ export function AuthProvider({ children }) {
       api('/api/auth/me').then(({ user }) => {
         setSession({ user });
         setProfile(user);
-        if (user.permissions?.category !== 'room_assistant') startSharedStorage(user.id, user.role === 'admin').catch(() => {});
+        if (user.permissions?.category !== 'room_assistant') startSharedStorage(user.id, ['admin', 'super_admin'].includes(user.role)).catch(() => {});
+        refreshMaintenance();
         setLoading(false);
       }).catch(() => {
         setToken(null);
@@ -44,7 +59,8 @@ export function AuthProvider({ children }) {
     const onLogin = (event) => {
       setSession({ user: event.detail });
       setProfile(event.detail);
-      if (event.detail.permissions?.category !== 'room_assistant') startSharedStorage(event.detail.id, event.detail.role === 'admin').catch(() => {});
+      if (event.detail.permissions?.category !== 'room_assistant') startSharedStorage(event.detail.id, ['admin', 'super_admin'].includes(event.detail.role)).catch(() => {});
+      refreshMaintenance();
       setLoading(false);
     };
     window.addEventListener('gestionale-login', onLogin);
@@ -59,21 +75,38 @@ export function AuthProvider({ children }) {
     };
   }, []);
 
+  useEffect(() => {
+    if (!profile?.id || !configuredApi) return undefined;
+    const refresh = () => refreshMaintenance();
+    refresh();
+    window.addEventListener('focus', refresh);
+    window.addEventListener('gestionale-maintenance-updated', refresh);
+    const timer = window.setInterval(refresh, 15000);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('gestionale-maintenance-updated', refresh);
+      window.clearInterval(timer);
+    };
+  }, [profile?.id]);
+
   const value = useMemo(() => ({
     session,
     profile,
     loading,
     configured: configuredApi,
-    permissions: profile?.role === 'admin' ? FULL_PERMISSIONS : (profile?.permissions || {}),
-    can: (area, action = 'access') => profile?.role === 'admin' || profile?.permissions?.[area]?.[action] === true,
+    maintenance,
+    refreshMaintenance,
+    permissions: ['admin', 'super_admin'].includes(profile?.role) ? FULL_PERMISSIONS : (profile?.permissions || {}),
+    can: (area, action = 'access') => ['admin', 'super_admin'].includes(profile?.role) || profile?.permissions?.[area]?.[action] === true,
     signOut: () => {
       setToken(null);
       stopSharedStorage();
       setSession(null);
       setProfile(null);
+      setMaintenance({ active: false, reason: null });
     },
     refreshProfile: () => loadProfile(session?.user?.id),
-  }), [session, profile, loading]);
+  }), [session, profile, loading, maintenance]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
