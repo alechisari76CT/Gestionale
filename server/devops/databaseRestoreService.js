@@ -80,6 +80,11 @@ const addEvent = async (jobId, step, level, message, progressPercent) => {
 };
 
 const setJobStatus = async (jobId, status, details = {}) => {
+  console.error('Restore job state change.', {
+    jobId,
+    to: status,
+    errorCode: details.errorCode || null,
+  });
   await pool.query(
     `update devops_jobs
      set status=$2::varchar,error_code=$3,error_message=$4,result=result||$5::jsonb,
@@ -89,6 +94,10 @@ const setJobStatus = async (jobId, status, details = {}) => {
      where id=$1`,
     [jobId, status, details.errorCode || null, details.errorMessage || null, JSON.stringify(details.result || {})],
   );
+};
+
+const logRestoreStep = (jobId, phase, step, detail = {}) => {
+  console.error('Restore step transition.', { jobId, phase, step, ...detail });
 };
 
 export const isRestoreBackupEligible = (backup) =>
@@ -370,6 +379,7 @@ export async function runDatabaseRestoreJob(jobId, user, dependencies = {}) {
   let validation;
   let environmentProtection;
   try {
+    logRestoreStep(jobId, 'enter', 'configuration_guard');
     environmentProtection = await protectEnvironment(process.cwd(), jobId);
     await addEvent(
       jobId,
@@ -378,6 +388,8 @@ export async function runDatabaseRestoreJob(jobId, user, dependencies = {}) {
       'Configurazione destinazione protetta prima del ripristino archivi.',
       4,
     );
+    logRestoreStep(jobId, 'exit', 'configuration_guard');
+    logRestoreStep(jobId, 'enter', 'restore.started');
     await addEvent(jobId, 'restore.started', 'info', 'Restore archivi avviato. Il database corrente non viene ancora modificato.', 5);
     const activeMaintenance = await getActiveMaintenance();
     if (!activeMaintenance.active) {
@@ -389,13 +401,23 @@ export async function runDatabaseRestoreJob(jobId, user, dependencies = {}) {
       });
       maintenanceActivated = true;
     }
+    logRestoreStep(jobId, 'exit', 'maintenance_activate', {
+      maintenanceActivated,
+      alreadyActive: activeMaintenance.active,
+    });
+    logRestoreStep(jobId, 'enter', 'restore.backup_created');
     preventiveBackup = await preventiveBackupFactory();
     await addEvent(jobId, 'restore.backup_created', 'success', 'Backup preventivo creato e verificato.', 15);
+    logRestoreStep(jobId, 'exit', 'restore.backup_created', { backupId: preventiveBackup.id });
     adapter = await adapterFactory();
+    logRestoreStep(jobId, 'enter', 'restore.temp_restore');
     stage = await adapter.prepareStage(jobId, backup);
     await addEvent(jobId, 'restore.temp_restore', 'success', 'Restore completato nel database temporaneo.', 35);
+    logRestoreStep(jobId, 'exit', 'restore.temp_restore', { stageName: stage.stageName });
+    logRestoreStep(jobId, 'enter', 'restore.validation');
     validation = await adapter.validateStage(stage.stageName);
     await addEvent(jobId, 'restore.validation', 'success', 'Schema, foreign key, tabelle e conteggi temporanei validati.', 55);
+    logRestoreStep(jobId, 'exit', 'restore.validation', { confidence: validation?.confidence });
     const selectedBackupRow = await pool.query('select * from devops_backups where id=$1', [backup.id]);
     const preventiveBackupRow = await pool.query('select * from devops_backups where id=$1', [preventiveBackup.id]);
     const [events, releases, currentJob] = await Promise.all([
@@ -410,7 +432,9 @@ export async function runDatabaseRestoreJob(jobId, user, dependencies = {}) {
       releases: releases.rows,
       actor: { id: user.id, name: user.display_name || user.username },
     };
+    logRestoreStep(jobId, 'enter', 'restore.switch');
     const switchResult = await adapter.switchDatabase(stage.stageName, jobId);
+    logRestoreStep(jobId, 'exit', 'restore.switch', switchResult);
     switched = true;
     controlState.events.push({
       step: 'restore.switch',
@@ -420,6 +444,7 @@ export async function runDatabaseRestoreJob(jobId, user, dependencies = {}) {
       created_at: new Date(),
     });
     await reconcileControlState(controlState, { maintenanceActive: true });
+    logRestoreStep(jobId, 'enter', 'restore.health');
     let health;
     try {
       health = await adapter.healthCheck();
@@ -433,6 +458,7 @@ export async function runDatabaseRestoreJob(jobId, user, dependencies = {}) {
       });
       throw healthError;
     }
+    logRestoreStep(jobId, 'exit', 'restore.health', health);
     await addEvent(jobId, 'restore.health', 'success', 'Health check post-switch superato.', 90);
     await verifyProtectedEnvironment(environmentProtection);
     const counts = await getApplicationDataCounts();
@@ -446,9 +472,11 @@ export async function runDatabaseRestoreJob(jobId, user, dependencies = {}) {
         databaseReport: 'DATABASE RIPRISTINATO E VALIDATO',
       },
     });
+    logRestoreStep(jobId, 'enter', 'maintenance_deactivate');
     await deactivateMaintenance(user, { confirmation: 'DISATTIVA MANUTENZIONE' }).catch(async () => {
       await pool.query('update devops_maintenance set active=false,deactivated_at=now(),updated_at=now() where environment=$1 and active', [config.appEnvironment]);
     });
+    logRestoreStep(jobId, 'exit', 'maintenance_deactivate');
     await addEvent(jobId, 'restore.succeeded', 'success', 'Restore archivi completato.', 100);
     await finalizeRestoreAudit({ job: controlState.job, user, backup, preventiveBackup, status: 'succeeded', result: { health }, validation });
   } catch (error) {
@@ -517,8 +545,26 @@ export async function runDatabaseRestoreJob(jobId, user, dependencies = {}) {
       await addEvent(jobId, 'restore.failed', 'error', 'Restore interrotto prima dello switch. Database produzione invariato.', 100);
       await finalizeRestoreAudit({ job, user, backup, preventiveBackup, status: 'failed', result: {}, validation });
     }
-    if (maintenanceActivated && finalStatus === 'failed') {
-      await pool.query('select 1').catch(() => {});
+    if (maintenanceActivated && (!switched || finalStatus === 'rolled_back')) {
+      logRestoreStep(jobId, 'enter', 'maintenance_recovery_deactivate', {
+        switched,
+        finalStatus,
+      });
+      try {
+        await deactivateMaintenance(user, { confirmation: 'DISATTIVA MANUTENZIONE' });
+      } catch (maintenanceError) {
+        await pool.query(
+          `update devops_maintenance
+           set active=false,deactivated_by=$2,deactivated_at=now(),updated_at=now()
+           where environment=$1 and active and operation_type='restore_database'`,
+          [config.appEnvironment, user.id],
+        ).catch(() => {});
+        console.error('Disattivazione manutenzione recovery fallback.', {
+          jobId,
+          error: maintenanceError.message,
+        });
+      }
+      logRestoreStep(jobId, 'exit', 'maintenance_recovery_deactivate', { finalStatus });
     }
   } finally {
     if (!switched && stage?.stageName) {
@@ -590,5 +636,36 @@ export async function recoverInterruptedDatabaseRestoreJobs() {
      where type='restore_database' and status in ('running','rolling_back')
      returning *`
   );
+  const recoveredIds = rows.map((row) => row.id);
+  if (recoveredIds.length) {
+    await pool.query(
+      `update devops_maintenance
+       set active=false,deactivated_at=now(),updated_at=now()
+       where active and operation_type='restore_database' and operation_id=any($1::uuid[])`,
+      [recoveredIds],
+    );
+  }
+  console.error('Interrupted restore jobs recovered.', {
+    jobIds: recoveredIds,
+    maintenanceDeactivated: recoveredIds.length,
+  });
+  const { rows: orphanedMaintenance } = await pool.query(
+    `update devops_maintenance m
+     set active=false,deactivated_at=now(),updated_at=now()
+     where m.active
+       and m.operation_type='restore_database'
+       and not exists (
+         select 1 from devops_jobs j
+         where j.id=m.operation_id
+           and j.status in ('running','rolling_back')
+       )
+     returning id,operation_id`,
+  );
+  if (orphanedMaintenance.length) {
+    console.error('Orphaned restore maintenance deactivated.', {
+      count: orphanedMaintenance.length,
+      maintenance: orphanedMaintenance,
+    });
+  }
   return rows.length;
 }
