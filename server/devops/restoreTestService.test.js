@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { calculateConfidence, generateRestoreTestDatabaseName } from './restoreTestService.js';
+import {
+  REQUIRED_RESTORE_TEST_PREFIX,
+  calculateConfidence,
+  generateRestoreTestDatabaseName,
+  isRestoreTestDatabaseName,
+} from './restoreTestService.js';
 
 test('restore test database names are generated only from prefix and UUID', () => {
   const name = generateRestoreTestDatabaseName(
@@ -12,8 +17,18 @@ test('restore test database names are generated only from prefix and UUID', () =
 });
 
 test('restore test rejects unsafe database prefix', () => {
-  const result = generateRestoreTestDatabaseName('unsafe-prefix-', '12345678');
-  assert.equal(result, 'unsafe_prefix_12345678');
+  assert.throws(
+    () => generateRestoreTestDatabaseName('unsafe-prefix-', '12345678'),
+    (error) => error.code === 'RESTORE_TEST_CONFIG_INVALID',
+  );
+});
+
+test('restore test accepts only the production-safe hardcoded temporary prefix', () => {
+  assert.equal(REQUIRED_RESTORE_TEST_PREFIX, 'gestionale_restore_test_');
+  assert.equal(isRestoreTestDatabaseName('gestionale_restore_test_12345678'), true);
+  assert.equal(isRestoreTestDatabaseName('gestionale'), false);
+  assert.equal(isRestoreTestDatabaseName('gestionale_restore_stage_12345678'), false);
+  assert.equal(isRestoreTestDatabaseName('alt_restore_test_12345678'), false);
 });
 
 test('restore confidence distinguishes pass, warning and failed checks', () => {

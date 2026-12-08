@@ -85,7 +85,7 @@ export async function createProductionRestoreAdapter() {
       await pipeline(createReadStream(backup.storage_path), createGunzip(), createWriteStream(dumpPath, { flags: 'wx' }));
       await pool.query(`create database ${quoteName(stageName)}`);
       try {
-        await restoreCommand(dumpPath, stageName);
+        await restoreCommand(dumpPath, stageName, { databaseType: 'managed' });
       } catch (error) {
         const admin = controlPool();
         await admin.query(`drop database if exists ${quoteName(stageName)}`);
@@ -155,7 +155,7 @@ export async function createProductionRestoreAdapter() {
       await pipeline(createReadStream(recoveryBackup.storage_path), createGunzip(), createWriteStream(dumpPath, { flags: 'wx' }));
       await pool.query(`create database ${quoteName(recoveryStage)}`);
       try {
-        await restoreCommand(dumpPath, recoveryStage);
+        await restoreCommand(dumpPath, recoveryStage, { databaseType: 'managed' });
         const validation = await verifyRestoredDatabase(recoveryStage);
         if (validation.confidence === 'failed') throw new DatabaseRestoreAdapterError('Backup preventivo non valido per recovery.', 'RESTORE_PREVENTIVE_INVALID');
         return { recoveryStage, validation };

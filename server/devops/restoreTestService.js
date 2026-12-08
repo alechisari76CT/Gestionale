@@ -31,17 +31,29 @@ export class RestoreTestServiceError extends Error {
 export const generateRestoreTestDatabaseName = (prefix, id) => {
   const compactId = String(id).replace(/[^a-z0-9]/gi, '').toLowerCase();
   const normalizedPrefix = String(prefix).replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase();
+  if (normalizedPrefix !== REQUIRED_RESTORE_TEST_PREFIX) {
+    throw new RestoreTestServiceError(
+      'Prefisso database test non autorizzato.',
+      503,
+      'RESTORE_TEST_CONFIG_INVALID',
+    );
+  }
   const name = `${normalizedPrefix}${compactId}`;
   if (!normalizedPrefix || name.length > 63) throw new RestoreTestServiceError('Prefisso database test non valido.', 503, 'RESTORE_TEST_CONFIG_INVALID');
   return name;
 };
 
-const normalizedRestoreTestPrefix = (prefix) => String(prefix).replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase();
+export const REQUIRED_RESTORE_TEST_PREFIX = 'gestionale_restore_test_';
+const configuredRestoreTestPrefix = () =>
+  String(config.restoreTestDatabasePrefix).replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase();
+const productionDatabaseName = () =>
+  new URL(config.databaseUrl).pathname.replace(/^\//, '');
 
-const isRestoreTestDatabaseName = (name) =>
+export const isRestoreTestDatabaseName = (name) =>
   /^[a-z0-9_]+$/.test(name)
-  && name.startsWith(normalizedRestoreTestPrefix(config.restoreTestDatabasePrefix))
-  && name !== new URL(config.databaseUrl).pathname.replace(/^\//, '');
+  && configuredRestoreTestPrefix() === REQUIRED_RESTORE_TEST_PREFIX
+  && String(name).startsWith(REQUIRED_RESTORE_TEST_PREFIX)
+  && name !== productionDatabaseName();
 
 const quoteIdentifier = (name) => {
   if (!isRestoreTestDatabaseName(name)) throw new RestoreTestServiceError('Database test non valido.', 500, 'RESTORE_TEST_DATABASE_INVALID');
@@ -61,6 +73,16 @@ export const postgresDetails = (databaseName) => {
   };
   if (url.searchParams.get('sslmode')) environment.PGSSLMODE = url.searchParams.get('sslmode');
   return { connectionString: url.toString(), environment };
+};
+
+const assertRestoreTestDatabaseName = (databaseName) => {
+  if (!isRestoreTestDatabaseName(databaseName)) {
+    throw new RestoreTestServiceError(
+      `Database temporaneo non autorizzato: ${databaseName || 'vuoto'}.`,
+      500,
+      'RESTORE_TEST_DATABASE_INVALID',
+    );
+  }
 };
 
 export const checksumFile = async (filePath) => {
@@ -155,7 +177,24 @@ const executeRestore = (resolved, args, environment, databaseName) => new Promis
   });
 });
 
-export const restoreCommand = async (archivePath, databaseName) => {
+export const restoreCommand = async (archivePath, databaseName, { databaseType = 'test' } = {}) => {
+  if (databaseType === 'test') {
+    assertRestoreTestDatabaseName(databaseName);
+  } else if (databaseType === 'managed') {
+    const prefix = String(config.restoreDatabasePrefix).replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase();
+    if (!/^[a-z0-9_]+$/.test(databaseName)
+      || !prefix
+      || !databaseName.startsWith(prefix)
+      || databaseName === productionDatabaseName()) {
+      throw new RestoreTestServiceError(
+        `Database staging non autorizzato: ${databaseName || 'vuoto'}.`,
+        500,
+        'RESTORE_TEST_DATABASE_INVALID',
+      );
+    }
+  } else {
+    throw new RestoreTestServiceError('Tipo database restore non autorizzato.', 500, 'RESTORE_TEST_DATABASE_TYPE_INVALID');
+  }
   const { environment } = postgresDetails(databaseName);
   const { rows: [server] } = await pool.query('show server_version');
   const resolved = await resolvePostgresCommand({
@@ -226,6 +265,7 @@ export const calculateConfidence = (checks) => {
 };
 
 export const verifyRestoredDatabase = async (databaseName) => {
+  assertRestoreTestDatabaseName(databaseName);
   const testPool = new Pool({ connectionString: postgresDetails(databaseName).connectionString, max: 2 });
   try {
     const { rows: tables } = await testPool.query(
@@ -278,16 +318,22 @@ export const verifyRestoredDatabase = async (databaseName) => {
 };
 
 export const cleanupTemporaryDatabase = async (testId, databaseName) => {
-  if (!isRestoreTestDatabaseName(databaseName)) {
-    throw new RestoreTestServiceError('Cleanup database test rifiutato.', 500, 'RESTORE_TEST_CLEANUP_REJECTED');
+  assertRestoreTestDatabaseName(databaseName);
+  if (databaseName === productionDatabaseName()) {
+    throw new RestoreTestServiceError('Cleanup del database produzione vietato.', 500, 'RESTORE_TEST_PRODUCTION_DATABASE_PROTECTED');
   }
   await pool.query('update devops_restore_tests set cleanup_started_at=coalesce(cleanup_started_at,now()) where id=$1', [testId]);
-  await pool.query(
+  const { rows: [terminated] } = await pool.query(
     `select pg_terminate_backend(pid)
      from pg_stat_activity
-     where datname=$1 and pid<>pg_backend_pid()`,
+     where datname=$1
+       and datname<>current_database()
+       and pid<>pg_backend_pid()`,
     [databaseName],
   );
+  if (databaseName === productionDatabaseName()) {
+    throw new RestoreTestServiceError('Terminazione del database produzione vietata.', 500, 'RESTORE_TEST_PRODUCTION_DATABASE_PROTECTED');
+  }
   await pool.query(`drop database if exists ${quoteIdentifier(databaseName)}`);
   await pool.query(
     `update devops_restore_tests
@@ -366,6 +412,7 @@ export async function startRestoreTest(backupId, user) {
   const testId = randomUUID();
   const correlationId = randomUUID();
   const databaseName = generateRestoreTestDatabaseName(config.restoreTestDatabasePrefix, testId);
+  assertRestoreTestDatabaseName(databaseName);
   const tempDirectory = path.resolve(process.cwd(), config.backupDirectory, '.restore-tests');
   const dumpPath = path.join(tempDirectory, `${testId}.dump`);
   const startedAt = Date.now();
