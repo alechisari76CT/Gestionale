@@ -5,7 +5,7 @@ import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
 import pg from 'pg';
 import { config } from '../config.js';
-import { closeApplicationPool, pool, reopenApplicationPool } from '../db.js';
+import { applicationDatabaseUrl, closeApplicationPool, pool, reopenApplicationPool } from '../db.js';
 import { checksumFile, postgresDetails, restoreCommand, verifyRestoredDatabase } from './restoreTestService.js';
 
 const { Pool } = pg;
@@ -20,7 +20,8 @@ export class DatabaseRestoreAdapterError extends Error {
 }
 
 const safePrefix = (value) => String(value).replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase();
-export const databaseName = () => new URL(config.databaseUrl).pathname.replace(/^\//, '');
+export const databaseName = (databaseUrl = config.databaseUrl) =>
+  new URL(applicationDatabaseUrl(databaseUrl)).pathname.replace(/^\//, '');
 export const isManagedRestoreDatabaseName = (name) => {
   const stagePrefix = safePrefix(config.restoreDatabasePrefix);
   const recoveryPrefix = safePrefix(config.restoreRecoveryPrefix);

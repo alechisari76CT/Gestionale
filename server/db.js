@@ -2,8 +2,13 @@ import pg from 'pg';
 import { config } from './config.js';
 
 const { Pool } = pg;
-export const applicationDatabaseUrl = () => {
-  return config.databaseUrl;
+export const APPLICATION_DATABASE_NAME = 'gestionale';
+export const SYSTEM_DATABASE_NAMES = Object.freeze(new Set(['postgres', 'template0', 'template1']));
+
+export const applicationDatabaseUrl = (databaseUrl = config.databaseUrl) => {
+  const url = new URL(databaseUrl);
+  url.pathname = `/${APPLICATION_DATABASE_NAME}`;
+  return url.toString();
 };
 export let pool = new Pool({ connectionString: applicationDatabaseUrl() });
 const attachPoolErrorHandler = (activePool) => {

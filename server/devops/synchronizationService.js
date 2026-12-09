@@ -448,7 +448,7 @@ export async function claimSynchronizationJob(jobId, db = pool) {
   let released = false;
   try {
     if (client.query && db.connect) await client.query('begin');
-    await recoverInterruptedSynchronizationJobs();
+    await recoverInterruptedSynchronizationJobs({ db: client });
     if (client.query && db.connect) await client.query('select pg_advisory_xact_lock(817246391035::bigint)');
     const { rows: [job] } = await client.query(
       `select id,type,environment,status,correlation_id
@@ -521,9 +521,9 @@ export async function claimSynchronizationJob(jobId, db = pool) {
   }
 }
 
-export async function recoverInterruptedSynchronizationJobs({ startup = false } = {}) {
+export async function recoverInterruptedSynchronizationJobs({ startup = false, db = pool } = {}) {
   const now = Date.now();
-  const { rows } = await pool.query(
+  const { rows } = await db.query(
     `select id,type,environment,status,correlation_id,user_id,started_at,updated_at,created_at,current_step,result
      from devops_jobs
      where type like 'sync_%'
@@ -570,7 +570,7 @@ export async function recoverInterruptedSynchronizationJobs({ startup = false } 
       workerAlive: workerPid ? workerAlive(workerPid) : false,
       reason: startup ? 'server_restart' : (workerPid ? 'stale_worker_timeout' : 'worker_missing'),
     });
-    const { rowCount } = await pool.query(
+    const { rowCount } = await db.query(
       `update devops_jobs
        set status='failed',
            error_code=$2,

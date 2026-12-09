@@ -7,7 +7,7 @@ import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
 import pg from 'pg';
 import { config } from '../config.js';
-import { pool } from '../db.js';
+import { applicationDatabaseUrl, pool } from '../db.js';
 import { writeDevOpsAudit } from './backupService.js';
 import {
   commandArguments,
@@ -47,7 +47,7 @@ export const REQUIRED_RESTORE_TEST_PREFIX = 'gestionale_restore_test_';
 const configuredRestoreTestPrefix = () =>
   String(config.restoreTestDatabasePrefix).replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase();
 const productionDatabaseName = () =>
-  new URL(config.databaseUrl).pathname.replace(/^\//, '');
+  new URL(applicationDatabaseUrl()).pathname.replace(/^\//, '');
 
 export const isRestoreTestDatabaseName = (name) =>
   /^[a-z0-9_]+$/.test(name)
