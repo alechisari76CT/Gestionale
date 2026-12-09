@@ -76,16 +76,34 @@ const publicEvent = (row) => ({
   createdAt: row.created_at,
 });
 
+export const shouldDeferSynchronizationClaim = (type) =>
+  type === 'sync_archives_pc_to_server';
+
+export const logPcToServerArchiveJob = (event, row, detail = {}) => {
+  if (row?.type !== 'sync_archives_pc_to_server') return;
+  console.error(event, {
+    jobId: row.id,
+    correlationId: row.correlation_id,
+    status: row.status,
+    active: ['running', 'rolling_back'].includes(row.status),
+    step: row.current_step,
+    startedAt: row.started_at,
+    updatedAt: row.updated_at,
+    ...detail,
+  });
+};
+
 export const addSynchronizationEvent = async (jobId, step, level, message, progressPercent) => {
   await pool.query(
     `insert into devops_job_events(job_id,step,level,message,progress_percent)
      values ($1,$2,$3,$4,$5)`,
     [jobId, step, level, message, progressPercent],
   );
-  await pool.query(
-    `update devops_jobs set current_step=$2,progress_percent=$3,updated_at=now() where id=$1`,
+  const { rows: [job] } = await pool.query(
+    `update devops_jobs set current_step=$2,progress_percent=$3,updated_at=now() where id=$1 returning *`,
     [jobId, step, progressPercent],
   );
+  logPcToServerArchiveJob('JOB STEP CHANGED', job);
 };
 
 export async function runVerifiedBackup(user) {
@@ -205,7 +223,7 @@ export async function restoreIncomingSynchronizationArchive({ body, checksumSha2
   try {
     await client.query('begin');
     await client.query('select pg_advisory_xact_lock(817246391035::bigint)');
-    const { rows: activeJobs } = await client.query(
+    const { rows: detectedActiveJobs } = await client.query(
       `select id,type,environment,status,correlation_id,started_at,updated_at,current_step
        from devops_jobs
        where environment=$1 and status in ('running','rolling_back')
@@ -213,6 +231,28 @@ export async function restoreIncomingSynchronizationArchive({ body, checksumSha2
        for update`,
       [config.appEnvironment],
     );
+    const importedPcToServerJobs = detectedActiveJobs
+      .filter((activeJob) => activeJob.type === 'sync_archives_pc_to_server');
+    if (importedPcToServerJobs.length) {
+      const { rows: cancelledImportedJobs } = await client.query(
+        `update devops_jobs
+         set status='failed',
+             error_code='SYNC_IMPORTED_ACTIVE_JOB',
+             error_message='Job PC to Server importato dal backup finale; nessun worker esiste sul server.',
+             completed_at=now(),updated_at=now()
+         where id=any($1::uuid[]) and type='sync_archives_pc_to_server'
+           and status in ('running','rolling_back')
+         returning *`,
+        [importedPcToServerJobs.map((activeJob) => activeJob.id)],
+      );
+      for (const cancelledJob of cancelledImportedJobs) {
+        logPcToServerArchiveJob('JOB FAILED', cancelledJob, {
+          reason: 'imported_pc_to_server_job_cannot_have_remote_worker',
+        });
+      }
+    }
+    const activeJobs = detectedActiveJobs
+      .filter((activeJob) => activeJob.type !== 'sync_archives_pc_to_server');
     console.error('Synchronization remote restore job creation.', {
       candidate: {
         software: 'restore_database',
@@ -337,6 +377,7 @@ export async function startSynchronization(user, kind, direction, options = {}) 
       ],
     );
     job = rows[0];
+    logPcToServerArchiveJob('JOB CREATED', job);
   } catch (error) {
     if (error.code === '23505') {
       throw new SynchronizationError('È già in corso un’altra sincronizzazione.', 409, 'SYNC_IN_PROGRESS');
@@ -466,6 +507,7 @@ export async function claimSynchronizationJob(jobId, db = pool) {
       );
     }
     if (db.connect) await client.query('commit');
+    logPcToServerArchiveJob('JOB STARTED', claimed);
     return claimed;
   } catch (error) {
     if (db.connect) await client.query('rollback').catch(() => {});

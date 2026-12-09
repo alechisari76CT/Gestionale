@@ -15,7 +15,9 @@ import {
   addSynchronizationEvent,
   claimSynchronizationJob,
   ensureSynchronizationJobAfterRestore,
+  logPcToServerArchiveJob,
   runVerifiedBackup,
+  shouldDeferSynchronizationClaim,
 } from './synchronizationService.js';
 import { receiveAndDeployPackage, requestPackageUploadTicket } from './packageUploadService.js';
 import { createProductionAdapter } from './deployAdapter.js';
@@ -75,11 +77,13 @@ const sendRemoteRequest = (remote, remotePath, { method = 'POST', body = null, h
 const checksum = (buffer) => createHash('sha256').update(buffer).digest('hex');
 
 const storeResult = async (job, status, details = {}) => {
-  await pool.query(
+  const { rows: [stored] } = await pool.query(
     `update devops_jobs
      set status=$2::varchar,progress_percent=$3,current_step=$4,result=$5::jsonb,
          error_code=$6,error_message=$7,completed_at=now(),updated_at=now()
-     where id=$1`,
+     where id=$1
+       and ($8::boolean=false or status in ('queued','running','rolling_back'))
+     returning *`,
     [
       job.id,
       status,
@@ -88,8 +92,15 @@ const storeResult = async (job, status, details = {}) => {
       JSON.stringify(details.result || {}),
       details.errorCode || null,
       details.errorMessage || null,
+      shouldDeferSynchronizationClaim(job.type),
     ],
   );
+  logPcToServerArchiveJob(
+    status === 'succeeded' ? 'JOB SUCCEEDED' : status === 'cancelled' ? 'JOB CANCELLED' : 'JOB FAILED',
+    stored,
+    { errorCode: stored?.error_code },
+  );
+  return stored;
 };
 
 const activateIncomingArchive = async ({ body, checksumSha256, user, synchronizationJobId }) => {
@@ -213,27 +224,60 @@ const run = async () => {
     [jobId],
   );
   if (!row) throw new Error('Sincronizzazione non disponibile.');
-  const claimed = await claimSynchronizationJob(jobId);
-  console.error('Synchronization worker claimed job.', {
-    jobId,
-    type: row.type,
-    environment: row.environment,
-    previousStatus: row.status,
-    status: claimed.status,
-    startedAt: claimed.started_at,
-  });
+  const operation = String(row.type).replace(/^sync_/, '');
+  const deferClaimUntilBackup = shouldDeferSynchronizationClaim(row.type);
+  let claimed = row;
+  let cancellationRequested = false;
+  const cancelOnSignal = async (signal) => {
+    if (cancellationRequested) return;
+    cancellationRequested = true;
+    await addSynchronizationEvent(jobId, 'cancelled', 'warning', `Worker interrotto dal segnale ${signal}.`, 100).catch(() => {});
+    await storeResult(row, 'cancelled', {
+      currentStep: 'cancelled',
+      errorCode: 'SYNC_WORKER_CANCELLED',
+      errorMessage: `Sincronizzazione annullata dal segnale ${signal}.`,
+    }).catch((error) => {
+      console.error('JOB CANCELLED persistence failed.', { jobId, error: error.message });
+    });
+    await pool.end().catch(() => {});
+    process.exit(0);
+  };
+  if (deferClaimUntilBackup) {
+    process.once('SIGTERM', () => void cancelOnSignal('SIGTERM'));
+    process.once('SIGINT', () => void cancelOnSignal('SIGINT'));
+  } else {
+    claimed = await claimSynchronizationJob(jobId);
+    console.error('Synchronization worker claimed job.', {
+      jobId,
+      type: row.type,
+      environment: row.environment,
+      previousStatus: row.status,
+      status: claimed.status,
+      startedAt: claimed.started_at,
+    });
+  }
   const user = {
     id: row.actor_id,
     username: row.username,
     display_name: row.display_name,
     role: row.role,
   };
-  const operation = String(row.type).replace(/^sync_/, '');
   let result = {};
 
   try {
     const preventive = await runVerifiedBackup(user);
     await addSynchronizationEvent(jobId, 'backup', 'success', 'Backup automatico creato e verificato con ripristino di prova.', 15);
+    if (deferClaimUntilBackup) {
+      claimed = await claimSynchronizationJob(jobId);
+      console.error('Synchronization worker claimed job after backup.', {
+        jobId,
+        type: row.type,
+        environment: row.environment,
+        previousStatus: row.status,
+        status: claimed.status,
+        startedAt: claimed.started_at,
+      });
+    }
 
     if (operation === 'application_pc_to_server') {
       await addSynchronizationEvent(jobId, 'application_prepare', 'info', 'Preparazione versione presente sul PC.', 25);
@@ -308,8 +352,11 @@ const run = async () => {
     }
 
     await addSynchronizationEvent(jobId, 'completed', 'success', 'Sincronizzazione completata e verificata.', 100);
-    await storeResult(row, 'succeeded', { result });
-    await writeDevOpsAudit({
+    const stored = await storeResult(row, 'succeeded', { result });
+    if (deferClaimUntilBackup && !stored) {
+      throw new Error(`Job ${jobId} non aggiornabile allo stato succeeded.`);
+    }
+    const successAudit = writeDevOpsAudit({
       correlationId: row.correlation_id,
       operation: 'synchronization.succeeded',
       userId: operation === 'archives_server_to_pc' ? null : user.id,
@@ -318,15 +365,23 @@ const run = async () => {
       riskOperation: operation.startsWith('application') ? 'deploy.publish' : 'database.restore',
       metadata: { jobId, operation, result },
     });
+    if (deferClaimUntilBackup) await successAudit.catch((auditError) => {
+      console.error('PC to Server success audit failed.', {
+        jobId,
+        correlationId: row.correlation_id,
+        error: auditError.message,
+      });
+    });
+    else await successAudit;
   } catch (error) {
-    const parentRecovery = await ensureSynchronizationJobAfterRestore(row).catch((recoveryError) => {
+    const parentRecovery = operation === 'archives_server_to_pc' ? await ensureSynchronizationJobAfterRestore(row).catch((recoveryError) => {
       console.error('Ripristino job padre sincronizzazione fallito.', {
         jobId: row.id,
         code: recoveryError.code || 'SYNC_PARENT_RESTORE_FAILED',
         message: recoveryError.message,
       });
       return null;
-    });
+    }) : null;
     if (parentRecovery?.restored) {
       await addSynchronizationEvent(
         jobId,
@@ -337,10 +392,30 @@ const run = async () => {
       ).catch(() => {});
     }
     await addSynchronizationEvent(jobId, 'failed', 'error', error.message || 'Sincronizzazione fallita.', 100).catch(() => {});
-    await storeResult(row, 'failed', {
-      errorCode: error.code || 'SYNC_FAILED',
-      errorMessage: error.message || 'Sincronizzazione fallita.',
-    }).catch(() => {});
+    try {
+      const stored = await storeResult(row, 'failed', {
+        errorCode: error.code || 'SYNC_FAILED',
+        errorMessage: error.message || 'Sincronizzazione fallita.',
+      });
+      if (deferClaimUntilBackup && !stored) {
+        throw new Error(`Job ${jobId} non aggiornabile allo stato failed.`);
+      }
+    } catch (finalizationError) {
+      console.error('JOB FAILED persistence failed.', {
+        jobId,
+        error: finalizationError.message,
+        originalError: error.message,
+      });
+      if (deferClaimUntilBackup) {
+        await pool.query(
+          `update devops_jobs
+           set status='failed',current_step='failed',error_code=$2,error_message=$3,
+               completed_at=now(),updated_at=now()
+           where id=$1 and status in ('queued','running','rolling_back')`,
+          [jobId, error.code || 'SYNC_FAILED', error.message || 'Sincronizzazione fallita.'],
+        );
+      }
+    }
     await writeDevOpsAudit({
       correlationId: row.correlation_id,
       operation: 'synchronization.failed',
@@ -358,13 +433,15 @@ const run = async () => {
 run().catch(async (error) => {
   console.error('Worker sincronizzazione non avviato.', error.message);
   if (jobId) {
-    await pool.query(
+    const failedResult = await pool.query(
       `update devops_jobs
        set status='failed',error_code='SYNC_WORKER_NOT_STARTED',
            error_message=$2,completed_at=now(),updated_at=now()
-       where id=$1 and status='queued'`,
+       where id=$1 and status='queued'
+       returning *`,
       [jobId, error.message],
-    ).catch(() => {});
+    ).catch(() => ({ rows: [] }));
+    logPcToServerArchiveJob('JOB FAILED', failedResult.rows[0], { reason: 'worker_not_started' });
   }
   await pool.end().catch(() => {});
 });

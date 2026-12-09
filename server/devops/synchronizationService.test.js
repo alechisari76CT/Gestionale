@@ -7,6 +7,7 @@ import {
   isSynchronizationLocalRequest,
   isSynchronizationJobStale,
   claimSynchronizationJob,
+  shouldDeferSynchronizationClaim,
 } from './synchronizationService.js';
 
 test('synchronization exposes exactly four approved directions', () => {
@@ -16,6 +17,8 @@ test('synchronization exposes exactly four approved directions', () => {
     'archives:pc-to-server': 'sync_archives_pc_to_server',
     'archives:server-to-pc': 'sync_archives_server_to_pc',
   });
+  assert.equal(shouldDeferSynchronizationClaim('sync_archives_pc_to_server'), true);
+  assert.equal(shouldDeferSynchronizationClaim('sync_archives_server_to_pc'), false);
 });
 
 test('synchronization operations have a timeout of at least ten minutes', () => {
