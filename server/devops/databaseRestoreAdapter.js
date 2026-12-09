@@ -188,8 +188,8 @@ export async function createProductionRestoreAdapter() {
         const { rows: transientJobs } = await stagePool.query(
           `select id,type,environment,status,correlation_id,started_at,updated_at,current_step
            from devops_jobs
-           where type like 'sync_%'
-             and status in ('queued','running','rolling_back')
+           where status in ('queued','running','rolling_back')
+             and (type like 'sync_%' or type in ('deploy_software','rollback_software','restore_database','application_update'))
            order by created_at`,
         );
         console.error('Restore stage transient synchronization jobs.', {
@@ -214,8 +214,8 @@ export async function createProductionRestoreAdapter() {
                  error_message='Job sincronizzazione transitorio neutralizzato durante il ripristino.',
                  completed_at=coalesce(completed_at,now()),
                  updated_at=now()
-             where type like 'sync_%'
-               and status in ('queued','running','rolling_back')`,
+             where status in ('queued','running','rolling_back')
+               and (type like 'sync_%' or type in ('deploy_software','rollback_software','restore_database','application_update'))`
           );
           console.error('Restore stage transient synchronization jobs neutralized.', {
             stageName,

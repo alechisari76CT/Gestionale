@@ -13,6 +13,7 @@ import { previewLocalPublish, publishLocalSoftware } from './localPublishService
 import {
   createIncomingArchiveBackup,
   addSynchronizationEvent,
+  claimSynchronizationJob,
   ensureSynchronizationJobAfterRestore,
   runVerifiedBackup,
 } from './synchronizationService.js';
@@ -212,14 +213,7 @@ const run = async () => {
     [jobId],
   );
   if (!row) throw new Error('Sincronizzazione non disponibile.');
-  const { rows: [claimed] } = await pool.query(
-    `update devops_jobs
-     set status='running',started_at=coalesce(started_at,now()),updated_at=now()
-     where id=$1 and status='queued'
-     returning *`,
-    [jobId],
-  );
-  if (!claimed) throw new Error(`Sincronizzazione ${jobId} non più in stato queued.`);
+  const claimed = await claimSynchronizationJob(jobId);
   console.error('Synchronization worker claimed job.', {
     jobId,
     type: row.type,

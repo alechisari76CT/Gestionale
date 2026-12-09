@@ -6,6 +6,7 @@ import {
   ensureSynchronizationJobAfterRestore,
   isSynchronizationLocalRequest,
   isSynchronizationJobStale,
+  claimSynchronizationJob,
 } from './synchronizationService.js';
 
 test('synchronization exposes exactly four approved directions', () => {
@@ -36,8 +37,9 @@ test('running synchronization becomes stale after its update timeout', () => {
     now,
   ), true);
   assert.equal(isSynchronizationJobStale(
-    { status: 'running', updated_at: new Date(now - 19 * 60 * 1000).toISOString() },
+    { status: 'running', updated_at: new Date(now - 19 * 60 * 1000).toISOString(), result: { workerPid: 12345 } },
     now,
+    { workerAlive: () => true },
   ), false);
 });
 
@@ -53,6 +55,25 @@ test('startup recovery considers any queued or running synchronization orphaned'
     now,
     { startup: true },
   ), true);
+});
+
+test('running synchronization with a missing or dead worker is stale before timeout', () => {
+  const now = Date.now();
+  const recent = new Date(now - 31_000).toISOString();
+  assert.equal(isSynchronizationJobStale(
+    { status: 'running', updated_at: recent, result: {} },
+    now,
+  ), true);
+  assert.equal(isSynchronizationJobStale(
+    { status: 'running', updated_at: recent, result: { workerPid: 12345 } },
+    now,
+    { workerAlive: () => false },
+  ), true);
+  assert.equal(isSynchronizationJobStale(
+    { status: 'running', updated_at: recent, result: { workerPid: 12345 } },
+    now,
+    { workerAlive: () => true },
+  ), false);
 });
 
 test('missing synchronization parent is restored before post-switch events', async () => {
@@ -171,5 +192,39 @@ test('parent reconstruction handles concurrent insert without unique violation',
   assert.equal(result.jobId, 'same-job');
   assert.equal(result.status, 'queued');
   assert.equal(result.existingJob.id, 'same-job');
+});
+
+test('claim refuses to start when another active job owns the environment', async () => {
+  const activeJob = {
+    id: 'active-job',
+    type: 'sync_archives_pc_to_server',
+    environment: 'development',
+    status: 'running',
+    correlation_id: 'active-correlation',
+  };
+  const queuedJob = {
+    id: 'queued-job',
+    type: 'sync_archives_pc_to_server',
+    environment: 'development',
+    status: 'queued',
+    correlation_id: 'queued-correlation',
+  };
+  const fakeDb = {
+    async connect() {
+      return {
+        async query(sql) {
+          if (sql.includes('select id,type,environment,status,correlation_id')
+            && sql.includes('for update')) return { rows: [queuedJob] };
+          if (sql.includes("status in ('running','rolling_back')")) return { rows: [activeJob] };
+          return { rows: [] };
+        },
+        release() {},
+      };
+    },
+  };
+  await assert.rejects(
+    claimSynchronizationJob('queued-job', fakeDb),
+    (error) => error.code === 'SYNC_ACTIVE_JOB_CONFLICT' && error.activeJobs[0].id === activeJob.id,
+  );
 });
 

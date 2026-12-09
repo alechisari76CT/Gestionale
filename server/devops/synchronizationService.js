@@ -14,6 +14,7 @@ import { resolveSynchronizationConfiguration } from './synchronizationConfigurat
 export const SYNCHRONIZATION_TIMEOUT_MS = 20 * 60 * 1000;
 export const SYNCHRONIZATION_STALE_JOB_MS = 20 * 60 * 1000;
 export const SYNCHRONIZATION_QUEUED_STALE_JOB_MS = 5 * 60 * 1000;
+export const SYNCHRONIZATION_WORKER_STALE_MS = 30 * 1000;
 export const SYNCHRONIZATION_TYPES = Object.freeze({
   'application:pc-to-server': 'sync_application_pc_to_server',
   'application:server-to-pc': 'sync_application_server_to_pc',
@@ -29,6 +30,12 @@ export const isSynchronizationJobStale = (job, now = Date.now(), options = {}) =
   const timestamp = job.updated_at || job.started_at || job.created_at;
   if (!timestamp) return options.startup === true;
   const ageMs = Math.max(0, now - new Date(timestamp).getTime());
+  if (['running', 'rolling_back'].includes(status)
+      && ageMs >= (options.workerThresholdMs ?? SYNCHRONIZATION_WORKER_STALE_MS)) {
+    const workerPid = Number(job.result?.workerPid || job.worker_pid || 0);
+    if (!workerPid) return true;
+    if (options.workerAlive != null && !options.workerAlive(workerPid)) return true;
+  }
   const threshold = status === 'queued'
     ? (options.queuedThresholdMs ?? SYNCHRONIZATION_QUEUED_STALE_JOB_MS)
     : (options.thresholdMs ?? SYNCHRONIZATION_STALE_JOB_MS);
@@ -330,6 +337,21 @@ export async function startSynchronization(user, kind, direction, options = {}) 
     env: { ...process.env, GESTIONALE_SYNC_PARENT_PID: String(process.pid) },
   });
   child.unref();
+  if (child.pid) {
+    await pool.query(
+      `update devops_jobs
+       set result=coalesce(result,'{}'::jsonb)||jsonb_build_object('workerPid',$2::int,'workerStartedAt',$3::text),
+           updated_at=now()
+       where id=$1`,
+      [job.id, child.pid, new Date().toISOString()],
+    ).catch((error) => {
+      console.error('Synchronization worker PID persistence failed.', {
+        jobId: job.id,
+        pid: child.pid,
+        error: error.message,
+      });
+    });
+  }
   console.error('Synchronization worker spawned.', {
     jobId: job.id,
     type: job.type,
@@ -355,10 +377,87 @@ export async function startSynchronization(user, kind, direction, options = {}) 
   return getSynchronizationJob(job.id);
 }
 
+export async function claimSynchronizationJob(jobId, db = pool) {
+  const client = db.connect ? await db.connect() : db;
+  let released = false;
+  try {
+    if (client.query && db.connect) await client.query('begin');
+    await recoverInterruptedSynchronizationJobs();
+    if (client.query && db.connect) await client.query('select pg_advisory_xact_lock(817246391035::bigint)');
+    const { rows: [job] } = await client.query(
+      `select id,type,environment,status,correlation_id
+       from devops_jobs
+       where id=$1 and type like 'sync_%'
+       for update`,
+      [jobId],
+    );
+    if (!job || job.status !== 'queued') {
+      const error = new SynchronizationError(
+        `Sincronizzazione ${jobId} non più in stato queued.`,
+        409,
+        'SYNC_CLAIM_STATE_INVALID',
+      );
+      error.job = job || null;
+      throw error;
+    }
+    const { rows: activeJobs } = await client.query(
+      `select id,type,environment,status,correlation_id
+       from devops_jobs
+       where environment=$1
+         and status in ('running','rolling_back')
+         and id<>$2
+       order by updated_at`,
+      [job.environment, job.id],
+    );
+    console.error('Synchronization worker claim.', {
+      jobId: job.id,
+      type: job.type,
+      environment: job.environment,
+      status: job.status,
+      correlationId: job.correlation_id,
+      activeJobs,
+    });
+    if (activeJobs.length) {
+      const error = new SynchronizationError(
+        `Claim sincronizzazione annullato: job attivo ${activeJobs[0].type} (${activeJobs[0].id}) in ${activeJobs[0].environment}.`,
+        409,
+        'SYNC_ACTIVE_JOB_CONFLICT',
+      );
+      error.activeJobs = activeJobs;
+      throw error;
+    }
+    const { rows: [claimed] } = await client.query(
+      `update devops_jobs
+       set status='running',started_at=coalesce(started_at,now()),updated_at=now()
+       where id=$1 and status='queued'
+       returning *`,
+      [job.id],
+    );
+    if (!claimed) {
+      throw new SynchronizationError(
+        `Sincronizzazione ${job.id} persa durante il claim.`,
+        409,
+        'SYNC_CLAIM_LOST',
+      );
+    }
+    if (db.connect) await client.query('commit');
+    return claimed;
+  } catch (error) {
+    if (db.connect) await client.query('rollback').catch(() => {});
+    throw error;
+  } finally {
+    if (db.connect) {
+      client.release();
+      released = true;
+    }
+    void released;
+  }
+}
+
 export async function recoverInterruptedSynchronizationJobs({ startup = false } = {}) {
   const now = Date.now();
   const { rows } = await pool.query(
-    `select id,type,environment,status,correlation_id,user_id,started_at,updated_at,created_at,current_step
+    `select id,type,environment,status,correlation_id,user_id,started_at,updated_at,created_at,current_step,result
      from devops_jobs
      where type like 'sync_%'
        and status in ('running','rolling_back','queued')
@@ -374,10 +473,19 @@ export async function recoverInterruptedSynchronizationJobs({ startup = false } 
          )
        )
      order by updated_at`,
-    [startup, SYNCHRONIZATION_QUEUED_STALE_JOB_MS, SYNCHRONIZATION_STALE_JOB_MS],
+    [startup, SYNCHRONIZATION_QUEUED_STALE_JOB_MS, SYNCHRONIZATION_WORKER_STALE_MS],
   );
   for (const job of rows) {
-    if (!isSynchronizationJobStale(job, now, { startup })) continue;
+    const workerPid = Number(job.result?.workerPid || 0);
+    const workerAlive = (pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (error) {
+        return error.code === 'EPERM';
+      }
+    };
+    if (!isSynchronizationJobStale(job, now, { startup, workerAlive })) continue;
     const ageMs = now - new Date(job.updated_at || job.started_at || job.created_at).getTime();
     console.error('Synchronization stale job recovered.', {
       jobId: job.id,
@@ -391,7 +499,9 @@ export async function recoverInterruptedSynchronizationJobs({ startup = false } 
       ageMs,
       ageSeconds: Math.max(0, Math.floor(ageMs / 1000)),
       lastStep: job.current_step,
-      reason: startup ? 'server_restart' : 'stale_timeout',
+      workerPid: workerPid || null,
+      workerAlive: workerPid ? workerAlive(workerPid) : false,
+      reason: startup ? 'server_restart' : (workerPid ? 'stale_worker_timeout' : 'worker_missing'),
     });
     const { rowCount } = await pool.query(
       `update devops_jobs
