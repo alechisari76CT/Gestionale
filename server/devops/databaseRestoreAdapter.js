@@ -20,12 +20,7 @@ export class DatabaseRestoreAdapterError extends Error {
 }
 
 const safePrefix = (value) => String(value).replace(/[^a-zA-Z0-9_]/g, '_').toLowerCase();
-export const databaseName = () => {
-  const configured = new URL(config.databaseUrl).pathname.replace(/^\//, '');
-  return ['postgres', 'template0', 'template1'].includes(configured)
-    ? process.env.DEVOPS_APPLICATION_DATABASE || 'gestionale'
-    : configured;
-};
+export const databaseName = () => new URL(config.databaseUrl).pathname.replace(/^\//, '');
 export const isManagedRestoreDatabaseName = (name) => {
   const stagePrefix = safePrefix(config.restoreDatabasePrefix);
   const recoveryPrefix = safePrefix(config.restoreRecoveryPrefix);
@@ -42,7 +37,7 @@ const quoteName = (name) => {
 
 const controlPool = () => {
   const url = new URL(config.databaseUrl);
-  url.pathname = '/postgres';
+  url.pathname = `/${databaseName() === 'postgres' ? 'template1' : 'postgres'}`;
   return new Pool({ connectionString: url.toString(), max: 2 });
 };
 
@@ -240,6 +235,10 @@ export async function createProductionRestoreAdapter() {
         activatedStage = true;
         reopenApplicationPool();
         applicationPoolReopened = true;
+        const parentPid = Number(process.env.GESTIONALE_SYNC_PARENT_PID || 0);
+        if (parentPid > 0) {
+          try { process.kill(parentPid, 'SIGUSR1'); } catch {}
+        }
         await waitForApplicationPool();
         return { currentName, recoveryName, stageName, switchedAt: new Date().toISOString() };
       } catch (error) {
@@ -312,6 +311,10 @@ export async function createProductionRestoreAdapter() {
         await client.query(`alter database ${quoteName(recoveryStage)} rename to ${quoteName(currentName)}`);
         reopenApplicationPool();
         applicationPoolReopened = true;
+        const parentPid = Number(process.env.GESTIONALE_SYNC_PARENT_PID || 0);
+        if (parentPid > 0) {
+          try { process.kill(parentPid, 'SIGUSR1'); } catch {}
+        }
         await waitForApplicationPool();
         return { currentName, failedName, recoveredFrom: recoveryStage };
       } catch (error) {

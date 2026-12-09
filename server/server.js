@@ -10,7 +10,7 @@ import { createReadStream } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
 import { config } from './config.js';
-import { initializeDatabase, pool, recoverMissingApplicationDatabase } from './db.js';
+import { closeApplicationPool, initializeDatabase, pool, recoverMissingApplicationDatabase, reopenApplicationPool } from './db.js';
 import { addWorkingDays, configurationFeasibility, processMachineAvailability, resolveCatalogCommercials, validateCatalogOffer } from './catalogOrderRules.js';
 import { getBuildInformation, getNormalizedInventory, getNormalizedResources, getNormalizedServices } from './devops/statusAdapter.js';
 import { BackupServiceError, createManualBackup, listBackups, verifyBackup } from './devops/backupService.js';
@@ -3624,3 +3624,18 @@ const shutdown = (signal) => {
 };
 process.once('SIGTERM', shutdown);
 process.once('SIGINT', shutdown);
+let applicationPoolQuiesced = false;
+process.on('SIGUSR2', async () => {
+  if (applicationPoolQuiesced) return;
+  applicationPoolQuiesced = true;
+  console.error('Application database pool quiesce requested.', { pid: process.pid });
+  await closeApplicationPool().catch((error) => {
+    console.error('Application database pool quiesce failed.', { error: error.message });
+  });
+});
+process.on('SIGUSR1', async () => {
+  if (!applicationPoolQuiesced) return;
+  reopenApplicationPool();
+  applicationPoolQuiesced = false;
+  console.error('Application database pool reopened.', { pid: process.pid });
+});

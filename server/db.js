@@ -2,16 +2,8 @@ import pg from 'pg';
 import { config } from './config.js';
 
 const { Pool } = pg;
-const configuredDatabaseName = () =>
-  decodeURIComponent(new URL(config.databaseUrl).pathname.replace(/^\//, ''));
-const applicationDatabaseName = () =>
-  ['postgres', 'template0', 'template1'].includes(configuredDatabaseName())
-    ? process.env.DEVOPS_APPLICATION_DATABASE || 'gestionale'
-    : configuredDatabaseName();
 export const applicationDatabaseUrl = () => {
-  const url = new URL(config.databaseUrl);
-  url.pathname = `/${applicationDatabaseName()}`;
-  return url.toString();
+  return config.databaseUrl;
 };
 export let pool = new Pool({ connectionString: applicationDatabaseUrl() });
 const attachPoolErrorHandler = (activePool) => {

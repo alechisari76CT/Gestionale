@@ -154,7 +154,25 @@ const activateIncomingArchive = async ({ body, checksumSha256, user, synchroniza
       },
     ],
   );
-  await runDatabaseRestoreJob(restoreJob.id, actor);
+  const parentPid = Number(process.env.GESTIONALE_SYNC_PARENT_PID || 0);
+  if (parentPid > 0) {
+    process.kill(parentPid, 'SIGUSR2');
+    console.error('Synchronization requested parent pool quiesce.', {
+      parentPid,
+      restoreJobId: restoreJob.id,
+    });
+  }
+  try {
+    await runDatabaseRestoreJob(restoreJob.id, actor);
+  } finally {
+    if (parentPid > 0) {
+      try { process.kill(parentPid, 'SIGUSR1'); } catch {}
+      console.error('Synchronization requested parent pool reopen.', {
+        parentPid,
+        restoreJobId: restoreJob.id,
+      });
+    }
+  }
   const { rows: [final] } = await pool.query('select * from devops_jobs where id=$1', [restoreJob.id]);
   if (!['succeeded'].includes(final?.status)) {
     const error = new Error(final?.error_message || 'Ripristino archivi non completato.');
