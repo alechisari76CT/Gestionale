@@ -199,54 +199,79 @@ export async function restoreIncomingSynchronizationArchive({ body, checksumSha2
   const preventive = await runVerifiedBackup(user);
   const imported = await createIncomingArchiveBackup({ body, checksumSha256, fileName, user });
   const correlationId = randomUUID();
-  const activeJobs = await pool.query(
-    `select id,type,environment,status,correlation_id
-     from devops_jobs
-     where environment=$1 and status in ('running','rolling_back')
-     order by created_at`,
-    [config.appEnvironment],
-  );
-  console.error('Synchronization restore job creation.', {
-    candidate: {
-      type: 'restore_database',
-      environment: config.appEnvironment,
-      status: 'running',
-      active: true,
-      correlationId,
-    },
-    activeSoftwareJobs: activeJobs.rows.map((job) => ({
-      jobId: job.id,
-      software: job.type,
-      environment: job.environment,
-      status: job.status,
-      active: true,
-      correlationId: job.correlation_id,
-    })),
-  });
-  if (activeJobs.rows.length) {
-    throw new SynchronizationError(
-      `Creazione restore annullata: esiste già un job attivo ${activeJobs.rows[0].type} (${activeJobs.rows[0].id}).`,
-      409,
-      'SYNC_ACTIVE_JOB_CONFLICT',
+  await recoverInterruptedSynchronizationJobs();
+  const client = await pool.connect();
+  let job;
+  try {
+    await client.query('begin');
+    await client.query('select pg_advisory_xact_lock(817246391035::bigint)');
+    const { rows: activeJobs } = await client.query(
+      `select id,type,environment,status,correlation_id,started_at,updated_at,current_step
+       from devops_jobs
+       where environment=$1 and status in ('running','rolling_back')
+       order by created_at
+       for update`,
+      [config.appEnvironment],
     );
-  }
-  const { rows: [job] } = await pool.query(
-    `insert into devops_jobs
-      (type,environment,status,risk_level,user_id,correlation_id,preview,current_step,started_at)
-     values ('restore_database',$1,'running','critical',$2,$3,$4,'restore.started',now())
-     returning *`,
-    [
-      config.appEnvironment,
-      user.id,
-      correlationId,
-      {
-        operation: 'restore_database',
-        backup: { id: imported.backup.id },
-        source: 'synchronization',
-        preventiveBackupId: preventive.backup.id,
+    console.error('Synchronization remote restore job creation.', {
+      candidate: {
+        software: 'restore_database',
+        environment: config.appEnvironment,
+        status: 'running',
+        active: true,
+        correlationId,
       },
-    ],
-  );
+      activeSoftwareJobs: activeJobs.map((activeJob) => ({
+        jobId: activeJob.id,
+        software: activeJob.type,
+        environment: activeJob.environment,
+        status: activeJob.status,
+        active: true,
+        correlationId: activeJob.correlation_id,
+        startedAt: activeJob.started_at,
+        updatedAt: activeJob.updated_at,
+        currentStep: activeJob.current_step,
+      })),
+    });
+    if (activeJobs.length) {
+      throw new SynchronizationError(
+        `Creazione restore annullata: esiste già un job attivo ${activeJobs[0].type} (${activeJobs[0].id}).`,
+        409,
+        'SYNC_ACTIVE_JOB_CONFLICT',
+      );
+    }
+    const { rows } = await client.query(
+      `insert into devops_jobs
+        (type,environment,status,risk_level,user_id,correlation_id,preview,current_step,started_at)
+       values ('restore_database',$1,'running','critical',$2,$3,$4,'restore.started',now())
+       returning *`,
+      [
+        config.appEnvironment,
+        user.id,
+        correlationId,
+        {
+          operation: 'restore_database',
+          backup: { id: imported.backup.id },
+          source: 'synchronization',
+          preventiveBackupId: preventive.backup.id,
+        },
+      ],
+    );
+    job = rows[0];
+    await client.query('commit');
+  } catch (error) {
+    await client.query('rollback').catch(() => {});
+    if (error?.code === '23505') {
+      throw new SynchronizationError(
+        'Creazione restore annullata: rilevato un altro job attivo durante il claim.',
+        409,
+        'SYNC_ACTIVE_JOB_CONFLICT',
+      );
+    }
+    throw error;
+  } finally {
+    client.release();
+  }
   await runDatabaseRestoreJob(job.id, user);
   const { rows: [finalJob] } = await pool.query('select status,result,error_code,error_message from devops_jobs where id=$1', [job.id]);
   if (finalJob?.status !== 'succeeded') {
