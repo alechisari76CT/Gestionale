@@ -284,6 +284,13 @@ const reconcileControlState = async (state, { maintenanceActive }) => {
         correlationId: activeJob.correlation_id,
       })),
     });
+    if (activeJobs.length > 0) {
+      throw new DatabaseRestoreError(
+        `Stato controllo non valido: ${activeJobs.length} job attivi prima del reconcile; ${activeJobs.map((entry) => `${entry.type}:${entry.id}`).join(', ')}`,
+        409,
+        'RESTORE_ACTIVE_JOB_CONFLICT',
+      );
+    }
     await client.query('delete from devops_job_events where job_id=$1', [job.id]);
     await client.query(
       `insert into devops_jobs

@@ -185,6 +185,44 @@ export async function createProductionRestoreAdapter() {
       const details = postgresDetails(stageName);
       const stagePool = new Pool({ connectionString: details.connectionString, max: 2 });
       try {
+        const { rows: transientJobs } = await stagePool.query(
+          `select id,type,environment,status,correlation_id,started_at,updated_at,current_step
+           from devops_jobs
+           where type like 'sync_%'
+             and status in ('queued','running','rolling_back')
+           order by created_at`,
+        );
+        console.error('Restore stage transient synchronization jobs.', {
+          stageName,
+          jobs: transientJobs.map((job) => ({
+            jobId: job.id,
+            software: job.type,
+            environment: job.environment,
+            status: job.status,
+            active: ['running', 'rolling_back'].includes(job.status),
+            correlationId: job.correlation_id,
+            currentStep: job.current_step,
+            startedAt: job.started_at,
+            updatedAt: job.updated_at,
+          })),
+        });
+        if (transientJobs.length) {
+          const { rowCount } = await stagePool.query(
+            `update devops_jobs
+             set status='failed',
+                 error_code='SYNC_IMPORTED_TRANSIENT_JOB',
+                 error_message='Job sincronizzazione transitorio neutralizzato durante il ripristino.',
+                 completed_at=coalesce(completed_at,now()),
+                 updated_at=now()
+             where type like 'sync_%'
+               and status in ('queued','running','rolling_back')`,
+          );
+          console.error('Restore stage transient synchronization jobs neutralized.', {
+            stageName,
+            count: rowCount,
+            jobs: transientJobs.map((job) => job.id),
+          });
+        }
         const counts = await getApplicationDataCounts(stagePool);
         const { rows: [health] } = await stagePool.query('select 1 as healthy');
         if (health?.healthy !== 1) throw new DatabaseRestoreAdapterError('Health database temporaneo fallita.', 'RESTORE_STAGE_HEALTH_FAILED');
