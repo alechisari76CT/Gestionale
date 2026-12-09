@@ -24,6 +24,7 @@ import { createProductionAdapter } from './deployAdapter.js';
 import { runDatabaseRestoreJob } from './databaseRestoreService.js';
 import { writeDevOpsAudit } from './backupService.js';
 import { resolveSynchronizationConfiguration } from './synchronizationConfigurationService.js';
+import { withApplicationUploadHeartbeat } from './applicationUploadHeartbeat.js';
 
 const jobId = String(process.argv[2] || '');
 const timeoutMs = 20 * 60 * 1000;
@@ -286,7 +287,11 @@ const run = async () => {
           addSynchronizationEvent(jobId, `application_${step}`, 'info', message, progress),
       });
       await addSynchronizationEvent(jobId, 'application_upload', 'info', 'Pubblicazione della versione preparata.', 55);
-      const deployed = await publishLocalSoftware(user, preview.previewId, 'PUBBLICA SOFTWARE');
+      const deployed = await withApplicationUploadHeartbeat(
+        jobId,
+        () => publishLocalSoftware(user, preview.previewId, 'PUBBLICA SOFTWARE'),
+        { db: pool },
+      );
       result = { preventiveBackupId: preventive.backup.id, version: deployed.version, localVersion: preview.localVersion };
     } else if (operation === 'application_server_to_pc') {
       await addSynchronizationEvent(jobId, 'application_download', 'info', 'Preparazione della versione online.', 30);
