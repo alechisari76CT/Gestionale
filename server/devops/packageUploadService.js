@@ -1,11 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
 import { createReadStream } from 'node:fs';
 import { lstat, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { pipeline } from 'node:stream/promises';
-import { promisify } from 'node:util';
+import AdmZip from 'adm-zip';
 import { config } from '../config.js';
 import { pool } from '../db.js';
 import { isAllowedPackagePath, normalizePackagePath, PACKAGE_REQUIRED_FILES } from './packageAllowlist.js';
@@ -13,7 +12,6 @@ import { createProductionAdapter } from './deployAdapter.js';
 import { runSoftwareTransition } from './deployService.js';
 import { createPreventiveDeployBackup, writeDevOpsAudit } from './backupService.js';
 
-const execFileAsync = promisify(execFile);
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 
 export class PackageUploadError extends Error {
@@ -95,17 +93,19 @@ export async function requestPackageUploadTicket({ manifest, checksumSha256, siz
   };
 }
 
-const inspectZipEntries = async (zipPath) => {
-  const { stdout } = await execFileAsync('unzip', ['-Z1', zipPath], { timeout: 60000, maxBuffer: 20 * 1024 * 1024 });
-  return stdout.split('\n').filter(Boolean).map((entry) => entry.replace(/\/$/, '')).filter(Boolean);
+export const inspectZipEntries = async (zipPath) => {
+  return new AdmZip(zipPath).getEntries()
+    .map((entry) => entry.entryName.replace(/\/$/, ''))
+    .filter(Boolean);
 };
 
-const inspectUncompressedSize = async (zipPath) => {
-  const { stdout } = await execFileAsync('unzip', ['-l', zipPath], { timeout: 60000, maxBuffer: 20 * 1024 * 1024 });
-  const lastLines = stdout.trim().split('\n').slice(-3).join(' ');
-  const match = lastLines.match(/\b(\d+)\s+\d+\s+files?\b/);
-  if (!match) throw new PackageUploadError('Impossibile verificare la dimensione ZIP.', 422, 'PACKAGE_ZIP_SIZE_INVALID');
-  return Number(match[1]);
+export const inspectUncompressedSize = async (zipPath) => {
+  return new AdmZip(zipPath).getEntries()
+    .reduce((total, entry) => total + Number(entry.header.size || 0), 0);
+};
+
+export const extractZipArchive = async (zipPath, destination) => {
+  new AdmZip(zipPath).extractAllTo(destination, true);
 };
 
 const walkAndRejectSymlinks = async (directory, relative = '') => {
@@ -166,7 +166,7 @@ export async function receiveAndDeployPackage(token, body, dependencies = {}) {
     if (uncompressedSize > config.publishMaxUncompressedBytes) {
       throw new PackageUploadError('Package decompresso troppo grande.', 413, 'PACKAGE_UNCOMPRESSED_TOO_LARGE');
     }
-    await execFileAsync('unzip', ['-q', zipPath, '-d', staging], { timeout: 120000, maxBuffer: 1024 * 1024 });
+    await extractZipArchive(zipPath, staging);
     await walkAndRejectSymlinks(staging);
     const extractedFiles = [];
     const collect = async (directory, relative = '') => {

@@ -1,6 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validatePackageManifest, PackageUploadError } from './packageUploadService.js';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import AdmZip from 'adm-zip';
+import {
+  extractZipArchive,
+  inspectUncompressedSize,
+  inspectZipEntries,
+  validatePackageManifest,
+  PackageUploadError,
+} from './packageUploadService.js';
 
 const checksum = 'a'.repeat(64);
 const validManifest = {
@@ -31,4 +41,21 @@ test('upload manifest rejects secrets, duplicate files and checksum mismatch', a
     validatePackageManifest(validManifest, 'b'.repeat(64), 100),
     PackageUploadError,
   );
+});
+
+test('upload package inspection and extraction do not require system unzip', async () => {
+  const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), 'gestionale-zip-test-'));
+  const zipPath = path.join(temporaryRoot, 'package.zip');
+  const destination = path.join(temporaryRoot, 'extracted');
+  try {
+    const zip = new AdmZip();
+    zip.addFile('server/server.js', Buffer.from('export default 1;'));
+    zip.writeZip(zipPath);
+    assert.deepEqual(await inspectZipEntries(zipPath), ['server/server.js']);
+    assert.equal(await inspectUncompressedSize(zipPath), Buffer.byteLength('export default 1;'));
+    await extractZipArchive(zipPath, destination);
+    assert.equal(await readFile(path.join(destination, 'server', 'server.js'), 'utf8'), 'export default 1;');
+  } finally {
+    await rm(temporaryRoot, { recursive: true, force: true });
+  }
 });

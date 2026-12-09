@@ -6,11 +6,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import { pipeline } from 'node:stream/promises';
+import AdmZip from 'adm-zip';
 import { config } from '../config.js';
 import { protectEnvironment, restoreProtectedEnvironment, verifyProtectedEnvironment } from './environmentProtectionService.js';
 
 const execFileAsync = promisify(execFile);
-const allowedCommands = new Set(['git', 'tar', 'unzip', 'node', 'npm', 'pm2']);
+const allowedCommands = new Set(['git', 'tar', 'node', 'npm', 'pm2']);
 const excludedTopLevel = new Set(['.git', '.local', 'backups', 'uploads', '.env', '.env.local', '.publish-manifest.json']);
 
 export class DeployAdapterError extends Error {
@@ -109,7 +110,7 @@ export async function createProductionAdapter(overrides = {}) {
     async prepareRelease(commitSha, jobId) {
       const releaseDir = await mkdtemp(path.join(releasesRoot, `job-${jobId.slice(0, 8)}-`));
       if (overrides.uploadedArchivePath) {
-        await run('unzip', ['-q', overrides.uploadedArchivePath, '-d', releaseDir], { timeout: 120000 });
+        new AdmZip(overrides.uploadedArchivePath).extractAllTo(releaseDir, true);
         return releaseDir;
       }
       const archivePath = path.join(releaseDir, 'release.tar');

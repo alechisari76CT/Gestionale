@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@vitejs/plugin-react": "^4.3.4",
+    "adm-zip": "^0.5.18",
     "bcryptjs": "^3.0.3",
     "cors": "^2.8.6",
     "dotenv": "^18.0.10",
