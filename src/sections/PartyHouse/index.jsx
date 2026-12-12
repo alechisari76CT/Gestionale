@@ -22,8 +22,9 @@ import {
 } from 'lucide-react';
 import EventCalendar, { AnimationPrintModal, BookingModal, EventPrintModal, OrdersPrintModal, ReceptionPrintModal } from './EventCalendar';
 import InvitationEditor from './InvitationEditor';
+import { countEventsByClient, prepareClientDeletion } from '../../clientEventLinks';
 import { synchronizeEventWarehouse } from '../../eventWarehouse';
-import { eventBookingType, getLocalDateKey, millisecondsUntilNextLocalMidnight, readEventBookings, readEventSettings } from '../../eventConfig';
+import { EVENT_BOOKINGS_KEY, eventBookingType, getLocalDateKey, millisecondsUntilNextLocalMidnight, readEventBookings, readEventSettings } from '../../eventConfig';
 import { readInvitationDocuments } from '../../invitationArchive';
 import { randomUUID } from '../../uuid';
 
@@ -277,6 +278,19 @@ function ClientDetailModal({ client, onClose, onEdit, onPrint }) {
 }
 
 function Clients() {
+  const readClientEventLinks = () => {
+    try {
+      return {
+        counts: countEventsByClient(localStorage.getItem(EVENT_BOOKINGS_KEY)),
+        error: null,
+      };
+    } catch (error) {
+      return {
+        counts: new Map(),
+        error: error instanceof Error ? error.message : 'Verifica eventi non disponibile.',
+      };
+    }
+  };
   const [clients, setClients] = useState(() => {
     try {
       return JSON.parse(localStorage.getItem('partyhouse-clients') ?? '[]');
@@ -290,6 +304,7 @@ function Clients() {
   const [printingClient, setPrintingClient] = useState(null);
   const [viewingClient, setViewingClient] = useState(null);
   const [showClientList, setShowClientList] = useState(() => localStorage.getItem('partyhouse-show-client-list') !== 'false');
+  const [clientEventLinks, setClientEventLinks] = useState(readClientEventLinks);
 
   useEffect(() => {
     try {
@@ -298,6 +313,18 @@ function Clients() {
       window.alert('Impossibile salvare i dati cliente: spazio di archiviazione esaurito. Riduci o rimuovi l’allegato.');
     }
   }, [clients]);
+  useEffect(() => {
+    const refresh = () => setClientEventLinks(readClientEventLinks());
+    const handleStorage = (event) => {
+      if (!event.key || event.key === EVENT_BOOKINGS_KEY) refresh();
+    };
+    window.addEventListener('focus', refresh);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, []);
 
   const filteredClients = useMemo(() => {
     const term = search.trim().toLowerCase();
@@ -332,9 +359,51 @@ function Clients() {
   };
 
   const deleteClient = (client) => {
-    if (window.confirm(`Eliminare ${client.name} ${client.surname}?`)) {
-      setClients((current) => current.filter((item) => item.id !== client.id));
+    const inspectDeletion = () => prepareClientDeletion({
+      clientsRaw: localStorage.getItem('partyhouse-clients'),
+      eventsRaw: localStorage.getItem(EVENT_BOOKINGS_KEY),
+      clientId: client.id,
+    });
+
+    let deletion;
+    try {
+      deletion = inspectDeletion();
+    } catch (error) {
+      setClientEventLinks(readClientEventLinks());
+      window.alert(`Impossibile verificare gli eventi collegati al cliente. ${error instanceof Error ? error.message : ''}`.trim());
+      return;
     }
+
+    if (!deletion.clientFound) {
+      setClients(deletion.clients);
+      window.alert('Il cliente non è più presente. L’elenco è stato aggiornato.');
+      return;
+    }
+    if (!deletion.allowed) {
+      setClientEventLinks(readClientEventLinks());
+      window.alert(`Impossibile eliminare ${client.name} ${client.surname}: sono presenti ${deletion.linkedEventCount} ${deletion.linkedEventCount === 1 ? 'evento collegato' : 'eventi collegati'}.`);
+      return;
+    }
+    if (!window.confirm(`Eliminare ${client.name} ${client.surname}?`)) return;
+
+    try {
+      deletion = inspectDeletion();
+    } catch (error) {
+      setClientEventLinks(readClientEventLinks());
+      window.alert(`Impossibile verificare gli eventi collegati al cliente. ${error instanceof Error ? error.message : ''}`.trim());
+      return;
+    }
+    if (!deletion.clientFound) {
+      setClients(deletion.clients);
+      window.alert('Il cliente non è più presente. L’elenco è stato aggiornato.');
+      return;
+    }
+    if (!deletion.allowed) {
+      setClientEventLinks(readClientEventLinks());
+      window.alert(`Eliminazione annullata: nel frattempo sono stati collegati ${deletion.linkedEventCount} ${deletion.linkedEventCount === 1 ? 'evento' : 'eventi'} al cliente.`);
+      return;
+    }
+    setClients(deletion.clients);
   };
 
   return (
@@ -368,12 +437,20 @@ function Clients() {
               <th>Indirizzo</th>
               <th>Email</th>
               <th>Allegati</th>
+              <th>Eventi collegati</th>
               <th><span className="sr-only">Azioni</span></th>
             </tr>
           </thead>
           <tbody>
-            {filteredClients.map((client) => (
-              <tr key={client.id}>
+            {filteredClients.map((client) => {
+              const linkedEventCount = clientEventLinks.counts.get(client.id) || 0;
+              const deletionBlocked = linkedEventCount > 0 || Boolean(clientEventLinks.error);
+              const deletionDescription = clientEventLinks.error
+                ? clientEventLinks.error
+                : linkedEventCount > 0
+                  ? `${linkedEventCount} ${linkedEventCount === 1 ? 'evento collegato' : 'eventi collegati'}`
+                  : 'Nessun evento collegato';
+              return <tr key={client.id}>
                 <td>
                   <button type="button" className="client-name client-name-link" onClick={() => setViewingClient(client)}>
                     <span><UserRound size={16} /></span>
@@ -385,15 +462,16 @@ function Clients() {
                 <td><span className="cell-with-icon">{(client.address || client.city) && <MapPin size={13} />}{[client.address, client.city, client.province, client.postalCode].filter(Boolean).join(', ') || <span className="muted">—</span>}</span></td>
                 <td>{client.email ? <a className="cell-with-icon client-contact-link" href={`mailto:${client.email}`}><Mail size={13} />{client.email}</a> : <span className="muted">—</span>}</td>
                 <td><span className={`client-attachment-status ${client.attachment ? 'present' : 'absent'}`}>{client.attachment ? 'SI' : 'NO'}</span></td>
+                <td><strong title={clientEventLinks.error || deletionDescription}>{clientEventLinks.error ? '—' : linkedEventCount}</strong></td>
                 <td>
                   <div className="row-actions">
                     <button onClick={(event) => { event.stopPropagation(); setPrintingClient(client); }} aria-label={`Stampa scheda ${client.name} ${client.surname}`}><Printer size={15} /></button>
                     <button onClick={(event) => { event.stopPropagation(); editClient(client); }} aria-label={`Modifica ${client.name} ${client.surname}`}><Edit3 size={15} /></button>
-                    <button className="danger" onClick={(event) => { event.stopPropagation(); deleteClient(client); }} aria-label={`Elimina ${client.name} ${client.surname}`}><Trash2 size={15} /></button>
+                    <button className="danger" disabled={deletionBlocked} onClick={(event) => { event.stopPropagation(); deleteClient(client); }} title={deletionDescription} aria-label={deletionBlocked ? `Eliminazione bloccata per ${client.name} ${client.surname}: ${deletionDescription}` : `Elimina ${client.name} ${client.surname}`}><Trash2 size={15} /></button>
                   </div>
                 </td>
-              </tr>
-            ))}
+              </tr>;
+            })}
           </tbody>
         </table>
 
